@@ -1,0 +1,6 @@
+{
+  "name": "Bình Nước Xanh — Thi đua Môi trường",
+  "description": "Trang web ghi nhận thi đua mang bình nước cá nhân của trường học, xử lý đặc trưng ảnh 100% cục bộ bằng HTML5 Canvas (không AI, không lưu ảnh gốc) và đồng bộ qua Supabase Free.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}
