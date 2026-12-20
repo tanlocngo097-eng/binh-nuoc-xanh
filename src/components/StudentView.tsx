@@ -14,6 +14,7 @@ import {
   Clock,
   Lock,
   RefreshCw,
+  RotateCw,
   ShieldCheck,
   Upload,
   X,
@@ -23,7 +24,10 @@ import {
   evaluateLiveScanFrame,
   extractBottleFeaturesFromFile,
   extractBottleFeaturesFromVideo,
+  extractLiveFrameWithContour,
   formatColorSummary,
+  hammingDistanceHex,
+  type CylinderGuide,
   type LiveScanHint,
 } from '../lib/bottleFeatures';
 import {
@@ -51,16 +55,29 @@ import {
   type SchoolClass,
   type SessionType,
   type Submission,
+  type SubmissionStatus,
 } from '../types';
 
 const LAST_CLASS_KEY_LIVE = 'eco-bottle-last-class-id';
 const LAST_CLASS_KEY_TEST = 'eco-bottle-last-class-id-demo';
-const REQUIRED_STABLE_FRAMES = 3;
-const SCAN_INTERVAL_MS = 400;
+const REQUIRED_FRONT_FRAMES = 4; // ~1.3s steady upright hold for Step 1
+const PAUSE_AFTER_STEP1_MS = 1200; // calm ~1.2s rest before starting Step 2
+const REQUIRED_ROTATE_FRAMES = 3; // ~1.0s steady confirmation for Step 2
+const SCAN_INTERVAL_MS = 320;
+const MANUAL_FALLBACK_DELAY_MS = 2000;
+const COOLDOWN_SECONDS_LIVE = 8;
+const COOLDOWN_SECONDS_TEST = 2;
+const ROTATION_MIN_DIFF = 7; // require genuine turn, ignore subtle hand jitter
+const MANUAL_ROTATION_MIN_DIFF = 4; // relaxed bit change for manual Step 2 confirmation
+const ROTATION_MAX_DIFF = 48; // allow wider angle shifts when rotating mugs/bottles
+const STATIC_REMIND_TICKS = 8; // ~2.5s without turning -> prompt user to rotate
+
+type LivenessPhase = 'front' | 'pause' | 'rotate' | 'verified';
 
 interface SubmitOutcome {
   submissionId: string;
   isTest: boolean;
+  status: SubmissionStatus;
   className: string;
   workDate: string;
   session: SessionType;
@@ -83,6 +100,148 @@ interface StudentViewProps {
   mode: AppMode;
 }
 
+/**
+ * Draw a crisp, rounded upright cylinder (circular rim & base ellipses + straight vertical walls
+ * + optional side handle arc for mugs) fitted to the real detected bottle/mug pixels.
+ * Clears the canvas completely when no valid upright bottle/mug is present.
+ */
+function drawLiveCylinder(
+  canvas: HTMLCanvasElement | null,
+  cylinder: CylinderGuide | null,
+  phase: LivenessPhase
+) {
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(rect.width * dpr);
+  const targetH = Math.round(rect.height * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+
+  if (!cylinder) return;
+
+  const stroke =
+    phase === 'verified'
+      ? '#34d399'
+      : phase === 'rotate'
+      ? '#38bdf8'
+      : '#facc15';
+  const fill =
+    phase === 'verified'
+      ? 'rgba(52, 211, 153, 0.16)'
+      : phase === 'rotate'
+      ? 'rgba(56, 189, 248, 0.15)'
+      : 'rgba(250, 204, 21, 0.13)';
+
+  const x = cylinder.x * rect.width;
+  const y = cylinder.y * rect.height;
+  const w = cylinder.w * rect.width;
+  const h = cylinder.h * rect.height;
+  const rx = w / 2;
+  const cx = x + rx;
+  const ry = Math.max(8, Math.min(rx * 0.34, h * 0.085));
+  const topY = y + ry;
+  const botY = y + h - ry;
+
+  ctx.save();
+  ctx.lineWidth = 3;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = stroke;
+  ctx.shadowColor = stroke;
+  ctx.shadowBlur = 10;
+
+  // Draw optional rounded mug handle arc(s) for 1-handle or 2-handle cups
+  if (cylinder.handleSide) {
+    const hTop = cylinder.handleTop * rect.height;
+    const hH = cylinder.handleHeight * rect.height;
+    const hMidY = hTop + hH / 2;
+    const hRx = Math.max(12, Math.min(28, w * 0.24));
+    const hRy = Math.max(16, hH / 2);
+    const sides: Array<'left' | 'right'> =
+      cylinder.handleSide === 'both' ? ['left', 'right'] : [cylinder.handleSide];
+
+    for (const side of sides) {
+      const startX = side === 'right' ? x + w - 2 : x + 2;
+      const dir = side === 'right' ? 1 : -1;
+
+      ctx.beginPath();
+      ctx.ellipse(
+        startX,
+        hMidY,
+        hRx,
+        hRy,
+        0,
+        dir === 1 ? -Math.PI / 2 : Math.PI / 2,
+        dir === 1 ? Math.PI / 2 : -Math.PI / 2,
+        false
+      );
+      ctx.stroke();
+
+      // Inner handle cut-out loop line for unmistakable mug handle feel
+      ctx.save();
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath();
+      ctx.ellipse(
+        startX,
+        hMidY,
+        Math.max(5, hRx - 8),
+        Math.max(8, hRy - 8),
+        0,
+        dir === 1 ? -Math.PI / 2 : Math.PI / 2,
+        dir === 1 ? Math.PI / 2 : -Math.PI / 2,
+        false
+      );
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Main upright cylinder silhouette (curved circular rim + straight vertical walls + circular base)
+  ctx.beginPath();
+  ctx.ellipse(cx, topY, rx, ry, 0, Math.PI, 0, false);
+  ctx.lineTo(x + w, botY);
+  ctx.ellipse(cx, botY, rx, ry, 0, 0, Math.PI, false);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner front lip arc of the circular top rim (3D cylinder cue)
+  ctx.save();
+  ctx.lineWidth = 2;
+  ctx.globalAlpha = 0.75;
+  ctx.beginPath();
+  ctx.ellipse(cx, topY, rx, ry, 0, 0, Math.PI, false);
+  ctx.stroke();
+  ctx.restore();
+
+  // Subtle tapered cap/lid ring cue for water bottles
+  if (cylinder.topCapRatio < 0.85) {
+    const capRx = Math.max(10, rx * Math.max(0.45, Math.min(0.75, cylinder.topCapRatio)));
+    const capRy = Math.max(5, ry * 0.6);
+    ctx.save();
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.7;
+    ctx.beginPath();
+    ctx.ellipse(cx, topY - capRy * 0.35, capRx, capRy, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
 export function StudentView({ mode }: StudentViewProps) {
   const isTest = mode === 'demo';
   const useRemote = isSupabaseConfigured && Boolean(supabase);
@@ -91,9 +250,19 @@ export function StudentView({ mode }: StudentViewProps) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const stableCountRef = useRef<number>(0);
   const autoLockRef = useRef<boolean>(false);
+  const phaseRef = useRef<LivenessPhase>('front');
+  const dhashFrontRef = useRef<string | null>(null);
+  const bodyHashFrontRef = useRef<string | null>(null);
+  const frontFeaturesRef = useRef<BottleFeatures | null>(null);
+  const manualStepRef = useRef<boolean>(false);
+  const pauseUntilRef = useRef<number>(0);
+  const rotateConfirmRef = useRef<number>(0);
+  const staticTicksRef = useRef<number>(0);
+  const lostObjectTicksRef = useRef<number>(0);
 
   const [clock, setClock] = useState(() => getVietnamClock());
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -105,14 +274,19 @@ export function StudentView({ mode }: StudentViewProps) {
   const [sessionCount, setSessionCount] = useState<number | null>(null);
   const [loadingCount, setLoadingCount] = useState(false);
 
-  // Live camera & FaceID-style auto-scan state
+  // Live camera & 2-phase Liveness auto-scan state
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [liveHint, setLiveHint] = useState<LiveScanHint | null>(null);
-  const [stableProgress, setStableProgress] = useState<number>(0);
+  const [livenessPhase, setLivenessPhase] = useState<LivenessPhase>('front');
+  const [scanProgress, setScanProgress] = useState<number>(0);
+  const [rotationPrompt, setRotationPrompt] = useState<string | null>(null);
+  const [manualSameAngleWarn, setManualSameAngleWarn] = useState<boolean>(false);
   const [uploadDiagnostic, setUploadDiagnostic] = useState<LiveScanHint | null>(null);
+  const [showManualFallback, setShowManualFallback] = useState<boolean>(isTest);
+  const [cooldownLeft, setCooldownLeft] = useState<number>(0);
 
   // Drag state (Test mode only)
   const [isDragging, setIsDragging] = useState(false);
@@ -133,14 +307,53 @@ export function StudentView({ mode }: StudentViewProps) {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    if (overlayCanvasRef.current) {
+      const ctx = overlayCanvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
+    }
     stableCountRef.current = 0;
     autoLockRef.current = false;
-    setStableProgress(0);
+    phaseRef.current = 'front';
+    dhashFrontRef.current = null;
+    bodyHashFrontRef.current = null;
+    frontFeaturesRef.current = null;
+    manualStepRef.current = false;
+    rotateConfirmRef.current = 0;
+    staticTicksRef.current = 0;
+    lostObjectTicksRef.current = 0;
+    setLivenessPhase('front');
+    setScanProgress(0);
+    setRotationPrompt(null);
+    setManualSameAngleWarn(false);
     setLiveHint(null);
     setCameraOpen(false);
     setCameraReady(false);
     setCameraStarting(false);
-  }, []);
+    setShowManualFallback(isTest);
+  }, [isTest]);
+
+  // Countdown cooldown after a successful submission to prevent double-submits
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const timer = window.setTimeout(() => {
+      setCooldownLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldownLeft]);
+
+  // In Official mode, keep manual shutter tucked away for 5 seconds so auto-scan leads
+  useEffect(() => {
+    if (!cameraOpen || !cameraReady) return;
+    if (isTest) {
+      setShowManualFallback(true);
+      return;
+    }
+    setShowManualFallback(false);
+    const timer = window.setTimeout(() => {
+      setShowManualFallback(true);
+    }, MANUAL_FALLBACK_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [cameraOpen, cameraReady, isTest]);
 
   useEffect(() => {
     return () => {
@@ -289,7 +502,10 @@ export function StudentView({ mode }: StudentViewProps) {
 
       if (!useRemote) {
         if (isTest) {
-          const count = getDemoSubmissions({ classId, workDate, session }).length;
+          // Only count approved & pending toward quota (exclude rejected)
+          const count = getDemoSubmissions({ classId, workDate, session }).filter(
+            (row) => row.status !== 'rejected'
+          ).length;
           setSessionCount(count);
         } else {
           setSessionCount(null);
@@ -306,14 +522,17 @@ export function StudentView({ mode }: StudentViewProps) {
       try {
         const { data, error } = await supabase
           .from('submissions')
-          .select('id,features')
+          .select('id,features,status')
           .eq('class_id', classId)
           .eq('work_date', workDate)
           .eq('session', session);
 
         if (!error && data) {
-          const filteredCount = (data as Pick<Submission, 'id' | 'features'>[]).filter(
-            (row) => Boolean(row.features?.is_test) === isTest
+          const filteredCount = (
+            data as Pick<Submission, 'id' | 'features' | 'status'>[]
+          ).filter(
+            (row) =>
+              Boolean(row.features?.is_test) === isTest && row.status !== 'rejected'
           ).length;
           setSessionCount(filteredCount);
         }
@@ -336,7 +555,11 @@ export function StudentView({ mode }: StudentViewProps) {
     effectiveSession !== null;
 
   const processExtractedFeatures = useCallback(
-    async (extracted: BottleFeatures, captureSource: CaptureSource): Promise<boolean> => {
+    async (
+      extracted: BottleFeatures,
+      captureSource: CaptureSource,
+      livenessVerified: boolean
+    ): Promise<boolean> => {
       if (!selectedClass || !canOperate) return false;
 
       let activeSettings = !useRemote && isTest ? getDemoSettings() : settings;
@@ -370,7 +593,7 @@ export function StudentView({ mode }: StudentViewProps) {
           title: 'Khung hình trống',
           reason:
             extracted.reject_reason ||
-            'Không phát hiện bình hoặc ca nước trong khung hình, vui lòng chụp lại gần hơn.',
+            'Chưa thấy vật thể rõ ràng — hãy đưa bình hoặc ca nước vào giữa khung',
           hintMessage: diag.message,
         });
         return false;
@@ -402,6 +625,7 @@ export function StudentView({ mode }: StudentViewProps) {
         ...extracted,
         is_test: isTest,
         capture_source: isTest ? captureSource : 'camera_stream',
+        liveness_verified: livenessVerified,
         needs_manual_review:
           extracted.object_verdict === 'plain_plastic_cup'
             ? true
@@ -436,14 +660,34 @@ export function StudentView({ mode }: StudentViewProps) {
         });
       }
 
+      const existingRowsActive = existingRows.filter((row) => row.status !== 'rejected');
+
       const dupResult = evaluateDuplicateAgainstSession(
         features,
-        existingRows,
+        existingRowsActive,
         activeSettings.dup_threshold
       );
 
-      const totalAfter = existingRows.length + 1;
+      // Quota counts ONLY approved + pending entries (never rejected or test entries)
+      const totalAfter = existingRowsActive.length + 1;
       const isOverQuotaFlag = totalAfter > selectedClass.max_students;
+
+      // Auto-approve when confidence_score >= 70 AND zero warnings
+      const hasAnyWarning =
+        dupResult.isDuplicate ||
+        isOverQuotaFlag ||
+        features.object_verdict === 'plain_plastic_cup' ||
+        features.object_verdict === 'empty_frame' ||
+        (features.review_reasons ?? []).length > 0;
+      const confidenceScore = features.confidence_score ?? 0;
+      const initialStatus: SubmissionStatus =
+        !hasAnyWarning && confidenceScore >= 70 ? 'approved' : 'pending';
+
+      const finalFeatures: BottleFeatures = {
+        ...features,
+        auto_approved: initialStatus === 'approved',
+        needs_manual_review: initialStatus !== 'approved',
+      };
 
       let insertedId = '';
       if (useRemote && supabase) {
@@ -454,10 +698,10 @@ export function StudentView({ mode }: StudentViewProps) {
             class_id: selectedClass.id,
             work_date: nowClock.workDate,
             session: activeSession,
-            features,
+            features: finalFeatures,
             is_duplicate_flag: dupResult.isDuplicate,
             is_over_quota_flag: isOverQuotaFlag,
-            status: 'pending',
+            status: initialStatus,
           })
           .select('id')
           .limit(1);
@@ -472,22 +716,25 @@ export function StudentView({ mode }: StudentViewProps) {
           class_id: selectedClass.id,
           work_date: nowClock.workDate,
           session: activeSession,
-          features,
+          features: finalFeatures,
           is_duplicate_flag: dupResult.isDuplicate,
           is_over_quota_flag: isOverQuotaFlag,
+          status: initialStatus,
         });
         insertedId = created.id;
       }
 
       setSessionCount(totalAfter);
+      setCooldownLeft(isTest ? COOLDOWN_SECONDS_TEST : COOLDOWN_SECONDS_LIVE);
       setOutcome({
         submissionId: insertedId,
         isTest,
+        status: initialStatus,
         className: selectedClass.name,
         workDate: nowClock.workDate,
         session: activeSession,
         points: activeSettings.points_per_cup,
-        features,
+        features: finalFeatures,
         isDuplicateFlag: dupResult.isDuplicate,
         isOverQuotaFlag,
         sessionTotalAfter: totalAfter,
@@ -501,7 +748,7 @@ export function StudentView({ mode }: StudentViewProps) {
   );
 
   const handleOpenCamera = async () => {
-    if (!canCapture) return;
+    if (!canCapture || cooldownLeft > 0) return;
     setCameraError(null);
     setSubmitError(null);
     setRejectedAttempt(null);
@@ -509,7 +756,18 @@ export function StudentView({ mode }: StudentViewProps) {
     setOutcome(null);
     stableCountRef.current = 0;
     autoLockRef.current = false;
-    setStableProgress(0);
+    phaseRef.current = 'front';
+    dhashFrontRef.current = null;
+    bodyHashFrontRef.current = null;
+    frontFeaturesRef.current = null;
+    manualStepRef.current = false;
+    rotateConfirmRef.current = 0;
+    staticTicksRef.current = 0;
+    lostObjectTicksRef.current = 0;
+    setLivenessPhase('front');
+    setScanProgress(0);
+    setRotationPrompt(null);
+    setManualSameAngleWarn(false);
     setLiveHint(null);
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -556,7 +814,9 @@ export function StudentView({ mode }: StudentViewProps) {
     }
   };
 
-  // FaceID-style live auto-scan loop (~400ms interval, immediately discards frame buffer)
+  // 2-Phase Liveness Auto-Scan Loop:
+  // Phase 1 (Front): lock dhash_front (0% -> 50%)
+  // Phase 2 (Rotate): verify natural object rotation vs static photo (50% -> 100%)
   useEffect(() => {
     if (!cameraOpen || !cameraReady || processing) return;
 
@@ -566,39 +826,149 @@ export function StudentView({ mode }: StudentViewProps) {
       if (videoEl.readyState < 2 || !videoEl.videoWidth) return;
 
       try {
-        const frameFeatures = extractBottleFeaturesFromVideo(videoEl);
+        const rect = videoEl.getBoundingClientRect();
+        const { features: frameFeatures, cylinder } = extractLiveFrameWithContour(
+          videoEl,
+          rect.width,
+          rect.height
+        );
+        drawLiveCylinder(overlayCanvasRef.current, cylinder, phaseRef.current);
         const hint = evaluateLiveScanFrame(frameFeatures);
         setLiveHint(hint);
 
-        if (hint.canAutoCapture) {
-          stableCountRef.current += 1;
-          setStableProgress(Math.min(REQUIRED_STABLE_FRAMES, stableCountRef.current));
+        if (phaseRef.current === 'front') {
+          if (hint.canAutoCapture && cylinder) {
+            stableCountRef.current += 1;
+            const pct = Math.min(
+              50,
+              Math.round((stableCountRef.current / REQUIRED_FRONT_FRAMES) * 50)
+            );
+            setScanProgress(pct);
 
-          if (stableCountRef.current >= REQUIRED_STABLE_FRAMES) {
-            autoLockRef.current = true;
-            setProcessing(true);
-            setSubmitError(null);
-            setRejectedAttempt(null);
-            setProcessingStage('Đã khóa khung hình ổn định — đang gửi ghi nhận...');
-            try {
-              const saved = await processExtractedFeatures(frameFeatures, 'camera_stream');
-              stopCamera();
-              if (!saved) {
-                autoLockRef.current = false;
-              }
-            } catch (err) {
-              stopCamera();
-              setSubmitError(
-                err instanceof Error ? err.message : 'Không thể gửi lượt quét lúc này.'
-              );
-            } finally {
-              setProcessing(false);
-              setProcessingStage('');
+            if (stableCountRef.current >= REQUIRED_FRONT_FRAMES) {
+              // Lock front view and rest ~1.2s calmly before starting Step 2 rotation tracking
+              dhashFrontRef.current = frameFeatures.dhash_64 ?? frameFeatures.dhash;
+              bodyHashFrontRef.current =
+                frameFeatures.dhash_body ?? frameFeatures.dhash_64 ?? frameFeatures.dhash;
+              frontFeaturesRef.current = frameFeatures;
+              manualStepRef.current = false;
+              pauseUntilRef.current = Date.now() + PAUSE_AFTER_STEP1_MS;
+              phaseRef.current = 'pause';
+              rotateConfirmRef.current = 0;
+              staticTicksRef.current = 0;
+              lostObjectTicksRef.current = 0;
+              setLivenessPhase('pause');
+              setScanProgress(50);
+              setManualSameAngleWarn(false);
+              setRotationPrompt('Đã khóa mặt trước! Nghỉ 1 giây rồi xoay nhẹ bình/ca...');
             }
+          } else {
+            stableCountRef.current = 0;
+            setScanProgress(0);
           }
-        } else {
-          stableCountRef.current = 0;
-          setStableProgress(0);
+          return;
+        }
+
+        if (phaseRef.current === 'pause') {
+          if (Date.now() >= pauseUntilRef.current) {
+            phaseRef.current = 'rotate';
+            setLivenessPhase('rotate');
+            setRotationPrompt('Bước 2/2: Xoay nhẹ bình/ca sang trái hoặc phải (~1/3 vòng)');
+          }
+          return;
+        }
+
+        if (phaseRef.current === 'rotate') {
+          if (frameFeatures.object_verdict === 'empty_frame') {
+            // Do not auto-reset Step 1 while the user is actively holding a manual 2-step capture
+            if (!manualStepRef.current) {
+              lostObjectTicksRef.current += 1;
+              if (lostObjectTicksRef.current >= 6) {
+                phaseRef.current = 'front';
+                stableCountRef.current = 0;
+                dhashFrontRef.current = null;
+                bodyHashFrontRef.current = null;
+                frontFeaturesRef.current = null;
+                rotateConfirmRef.current = 0;
+                staticTicksRef.current = 0;
+                setLivenessPhase('front');
+                setScanProgress(0);
+                setRotationPrompt(null);
+                setManualSameAngleWarn(false);
+              }
+            }
+            return;
+          }
+
+          lostObjectTicksRef.current = 0;
+
+          if (!hint.canAutoCapture || manualStepRef.current) {
+            return;
+          }
+
+          const frontFull = dhashFrontRef.current ?? '';
+          const frontBody = bodyHashFrontRef.current ?? frontFull;
+          const curFull = frameFeatures.dhash_64 ?? frameFeatures.dhash;
+          const curBody = frameFeatures.dhash_body ?? curFull;
+
+          const distFull = hammingDistanceHex(frontFull, curFull);
+          const distBody = hammingDistanceHex(frontBody, curBody);
+          const maxChange = Math.max(distFull, distBody);
+
+          if (maxChange >= ROTATION_MIN_DIFF && distFull <= ROTATION_MAX_DIFF) {
+            staticTicksRef.current = 0;
+            rotateConfirmRef.current += 1;
+            const stepPct = Math.min(
+              100,
+              50 + Math.round((rotateConfirmRef.current / REQUIRED_ROTATE_FRAMES) * 50)
+            );
+            setScanProgress(stepPct);
+            setRotationPrompt('Rất tốt! Giữ thêm một nhịp để hoàn tất...');
+
+            if (rotateConfirmRef.current >= REQUIRED_ROTATE_FRAMES) {
+              phaseRef.current = 'verified';
+              setLivenessPhase('verified');
+              setScanProgress(100);
+              autoLockRef.current = true;
+              setProcessing(true);
+              setSubmitError(null);
+              setRejectedAttempt(null);
+              setProcessingStage('Đã xác nhận xoay vật thật — đang gửi ghi nhận...');
+              try {
+                const saved = await processExtractedFeatures(
+                  frameFeatures,
+                  'camera_stream',
+                  true
+                );
+                stopCamera();
+                if (!saved) {
+                  autoLockRef.current = false;
+                }
+              } catch (err) {
+                stopCamera();
+                setSubmitError(
+                  err instanceof Error ? err.message : 'Không thể gửi lượt quét lúc này.'
+                );
+              } finally {
+                setProcessing(false);
+                setProcessingStage('');
+              }
+            }
+          } else if (maxChange < ROTATION_MIN_DIFF) {
+            staticTicksRef.current += 1;
+            rotateConfirmRef.current = 0;
+            setScanProgress(50);
+            if (staticTicksRef.current >= STATIC_REMIND_TICKS) {
+              setRotationPrompt('Hãy xoay nhẹ ca/bình để xác nhận vật thật');
+            }
+          } else {
+            // Sudden huge scene swap — update front reference gently instead of accepting
+            dhashFrontRef.current = curFull;
+            bodyHashFrontRef.current = curBody;
+            rotateConfirmRef.current = 0;
+            setScanProgress(50);
+            setRotationPrompt('Giữ cùng một bình/ca và xoay nhẹ sang bên');
+          }
         }
       } catch {
         // Ignore transient unready frames
@@ -608,22 +978,93 @@ export function StudentView({ mode }: StudentViewProps) {
     return () => window.clearInterval(timer);
   }, [cameraOpen, cameraReady, processing, processExtractedFeatures, stopCamera]);
 
-  // Manual fallback shutter button
+  const handleRestartManualStep1 = () => {
+    phaseRef.current = 'front';
+    stableCountRef.current = 0;
+    dhashFrontRef.current = null;
+    bodyHashFrontRef.current = null;
+    frontFeaturesRef.current = null;
+    manualStepRef.current = false;
+    rotateConfirmRef.current = 0;
+    staticTicksRef.current = 0;
+    lostObjectTicksRef.current = 0;
+    setLivenessPhase('front');
+    setScanProgress(0);
+    setRotationPrompt(null);
+    setManualSameAngleWarn(false);
+    setSubmitError(null);
+    setRejectedAttempt(null);
+  };
+
+  // True 2-step manual shutter flow:
+  // Step 1 locks the front angle and prompts user to rotate.
+  // Step 2 captures the rotated angle and verifies angle change before submitting.
   const handleManualCapture = async () => {
     const videoEl = videoRef.current;
     if (!videoEl || !cameraReady || processing || autoLockRef.current) return;
 
-    autoLockRef.current = true;
-    setProcessing(true);
     setSubmitError(null);
     setRejectedAttempt(null);
-    setOutcome(null);
-    setProcessingStage('Đang phân tích hình ảnh từ camera...');
 
     try {
-      const extracted = extractBottleFeaturesFromVideo(videoEl);
+      const rect = videoEl.getBoundingClientRect();
+      const extracted = extractBottleFeaturesFromVideo(videoEl, rect.width, rect.height);
+
+      // Step 1: Capture front view and transition cleanly to Step 2 (rotate)
+      if (phaseRef.current === 'front') {
+        if (extracted.object_verdict === 'empty_frame' && !isTest) {
+          setRotationPrompt(
+            'Chưa thấy bình/ca rõ trong viền bo tròn — đặt gọn vào giữa rồi bấm Chụp bước 1'
+          );
+          return;
+        }
+        dhashFrontRef.current = extracted.dhash_64 ?? extracted.dhash;
+        bodyHashFrontRef.current =
+          extracted.dhash_body ?? extracted.dhash_64 ?? extracted.dhash;
+        frontFeaturesRef.current = extracted;
+        manualStepRef.current = true;
+        phaseRef.current = 'rotate';
+        setLivenessPhase('rotate');
+        setScanProgress(50);
+        setManualSameAngleWarn(false);
+        setRotationPrompt(
+          'Đã chụp bước 1! Hãy xoay nhẹ bình/ca sang trái hoặc phải (~1/3 vòng) rồi bấm Chụp bước 2'
+        );
+        return;
+      }
+
+      // Step 2: Capture rotated view and compare against Step 1
+      const frontFull = dhashFrontRef.current ?? '';
+      const frontBody = bodyHashFrontRef.current ?? frontFull;
+      const curFull = extracted.dhash_64 ?? extracted.dhash;
+      const curBody = extracted.dhash_body ?? curFull;
+      const distFull = hammingDistanceHex(frontFull, curFull);
+      const distBody = hammingDistanceHex(frontBody, curBody);
+      const maxChange = Math.max(distFull, distBody);
+
+      if (maxChange < MANUAL_ROTATION_MIN_DIFF) {
+        setManualSameAngleWarn(true);
+        setRotationPrompt(
+          'Góc chụp gần giống bước 1 — hãy xoay bình/ca sang bên một chút rồi bấm Chụp bước 2'
+        );
+        return;
+      }
+
+      phaseRef.current = 'verified';
+      setLivenessPhase('verified');
+      setScanProgress(100);
+      autoLockRef.current = true;
+      setProcessing(true);
+      setOutcome(null);
+      setProcessingStage('Đã ghi nhận 2 góc — đang gửi kết quả...');
+
+      const livenessOk = distFull <= ROTATION_MAX_DIFF;
+      const targetFeatures =
+        extracted.object_verdict === 'empty_frame' && frontFeaturesRef.current
+          ? frontFeaturesRef.current
+          : extracted;
       stopCamera();
-      await processExtractedFeatures(extracted, 'camera_stream');
+      await processExtractedFeatures(targetFeatures, 'camera_stream', livenessOk);
     } catch (err) {
       stopCamera();
       setSubmitError(
@@ -635,7 +1076,29 @@ export function StudentView({ mode }: StudentViewProps) {
     }
   };
 
-  // Test-mode only file handler (NEVER executed in Official mode)
+  // Fallback submit if user genuinely couldn't pass manual rotation diff (sent to pending review)
+  const handleForceSubmitUnverified = async () => {
+    const front = frontFeaturesRef.current;
+    if (!front || processing || autoLockRef.current) return;
+    autoLockRef.current = true;
+    setProcessing(true);
+    setSubmitError(null);
+    setOutcome(null);
+    setProcessingStage('Đang gửi lượt chụp chờ thầy cô duyệt...');
+    try {
+      stopCamera();
+      await processExtractedFeatures(front, 'camera_stream', false);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : 'Có lỗi khi gửi lượt chụp. Vui lòng thử lại.'
+      );
+    } finally {
+      setProcessing(false);
+      setProcessingStage('');
+    }
+  };
+
+  // Test-mode only file handler (NEVER executed in Official mode; liveness_verified = false)
   const handleUploadedFile = useCallback(
     async (file: File) => {
       if (!isTest) {
@@ -661,7 +1124,7 @@ export function StudentView({ mode }: StudentViewProps) {
         const extracted = await extractBottleFeaturesFromFile(file);
         const hint = evaluateLiveScanFrame(extracted);
         setUploadDiagnostic(hint);
-        await processExtractedFeatures(extracted, 'file_upload');
+        await processExtractedFeatures(extracted, 'file_upload', false);
       } catch (err) {
         setSubmitError(
           err instanceof Error ? err.message : 'Có lỗi xảy ra khi xử lý ảnh. Vui lòng thử lại.'
@@ -742,7 +1205,6 @@ export function StudentView({ mode }: StudentViewProps) {
     sessionCount !== null &&
     sessionCount >= selectedClass.max_students;
 
-  const isScanReady = liveHint?.state === 'ready';
   const isScanWarning =
     liveHint?.state === 'empty' || liveHint?.state === 'cup_warning';
 
@@ -757,6 +1219,7 @@ export function StudentView({ mode }: StudentViewProps) {
       {outcome && (
         <OutcomeCard
           outcome={outcome}
+          cooldownLeft={cooldownLeft}
           onScanNext={handleOpenCamera}
           onClose={() => setOutcome(null)}
         />
@@ -935,36 +1398,45 @@ export function StudentView({ mode }: StudentViewProps) {
                       className="w-full h-full object-cover"
                     />
 
-                    {/* FaceID-style scan ring overlay */}
+                    {/* Real-time contour canvas traced directly around the actual bottle/mug */}
+                    <canvas
+                      ref={overlayCanvasRef}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 w-full h-full"
+                    />
+
+                    {/* Minimal status chip + subtle progress bar (no fake static bottle outline) */}
                     <div
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-5 gap-3"
+                      className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-3.5"
                     >
-                      <span className="px-3 py-1 rounded-full bg-black/55 text-white text-xs font-medium backdrop-blur-xs">
-                        Đưa bình hoặc ca nước vào trong khung quét
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/65 text-white text-xs font-medium backdrop-blur-xs">
+                        {livenessPhase === 'verified' ? (
+                          'Đã xác nhận 2 góc!'
+                        ) : livenessPhase === 'pause' ? (
+                          'Đã khóa bước 1 — nghỉ 1 giây...'
+                        ) : livenessPhase === 'rotate' ? (
+                          <>
+                            <RotateCw className="w-3.5 h-3.5 text-sky-300" />
+                            <span>Bước 2/2: Xoay nhẹ sang trái/phải</span>
+                          </>
+                        ) : (
+                          'Bước 1/2: Hướng camera vào bình/ca'
+                        )}
                       </span>
 
-                      <div
-                        className={`h-[70%] aspect-[3/4] max-w-[78%] rounded-[42%] transition-all duration-200 ${
-                          isScanReady
-                            ? 'border-[3.5px] border-solid border-emerald-400 shadow-[0_0_0_9999px_rgba(2,6,23,0.42)]'
-                            : isScanWarning
-                            ? 'border-[3px] border-dashed border-amber-400 shadow-[0_0_0_9999px_rgba(2,6,23,0.48)]'
-                            : 'border-[3px] border-dashed border-white/85 shadow-[0_0_0_9999px_rgba(2,6,23,0.48)]'
-                        }`}
-                      />
-
-                      {/* Stability bar when frame is valid */}
-                      {isScanReady && (
-                        <div className="w-36 h-1.5 rounded-full bg-white/30 overflow-hidden">
-                          <div
-                            className="h-full bg-emerald-400 transition-all duration-200"
-                            style={{
-                              width: `${Math.round((stableProgress / REQUIRED_STABLE_FRAMES) * 100)}%`,
-                            }}
-                          />
-                        </div>
-                      )}
+                      <div className="w-40 h-1.5 rounded-full bg-black/45 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            livenessPhase === 'verified'
+                              ? 'bg-emerald-400'
+                              : livenessPhase === 'rotate'
+                              ? 'bg-sky-400'
+                              : 'bg-amber-300'
+                          }`}
+                          style={{ width: `${scanProgress}%` }}
+                        />
+                      </div>
                     </div>
 
                     {!cameraReady && (
@@ -979,26 +1451,54 @@ export function StudentView({ mode }: StudentViewProps) {
                     role="status"
                     aria-live="polite"
                     className={`rounded-xl border px-3.5 py-2.5 text-sm font-medium text-center transition-colors ${
-                      isScanReady
+                      livenessPhase === 'verified'
                         ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                        : livenessPhase === 'pause'
+                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
+                        : livenessPhase === 'rotate'
+                        ? manualSameAngleWarn
+                          ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
+                          : 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-900 dark:text-sky-200'
                         : isScanWarning
                         ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-700 dark:text-slate-300'
                     }`}
                   >
-                    {liveHint?.message ?? 'Đưa bình hoặc ca nước vào trong khung quét'}
+                    {(livenessPhase === 'rotate' || livenessPhase === 'pause') && rotationPrompt
+                      ? rotationPrompt
+                      : liveHint?.message ?? 'Hướng camera vào bình hoặc ca nước đứng thẳng'}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handleManualCapture}
-                      disabled={!cameraReady || processing}
-                      className="sm:col-span-2 min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      <Camera className="w-4 h-4 shrink-0" />
-                      <span>{processing ? 'Đang ghi nhận...' : 'Chụp thủ công'}</span>
-                    </button>
+                    {showManualFallback || livenessPhase === 'rotate' ? (
+                      <button
+                        type="button"
+                        onClick={handleManualCapture}
+                        disabled={!cameraReady || processing}
+                        className={`sm:col-span-2 min-h-[46px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                          livenessPhase === 'rotate'
+                            ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                            : 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {livenessPhase === 'rotate' ? (
+                          <RotateCw className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <Camera className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>
+                          {processing
+                            ? 'Đang ghi nhận...'
+                            : livenessPhase === 'rotate'
+                            ? 'Chụp bước 2 (góc xoay)'
+                            : 'Chụp bước 1 (mặt trước)'}
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="sm:col-span-2 min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 text-xs font-medium flex items-center justify-center">
+                        Đang tự động quét mặt trước...
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={stopCamera}
@@ -1009,15 +1509,38 @@ export function StudentView({ mode }: StudentViewProps) {
                       <span>Đóng</span>
                     </button>
                   </div>
+
+                  {livenessPhase === 'rotate' && (
+                    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={handleRestartManualStep1}
+                        disabled={processing}
+                        className="text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline underline-offset-2 cursor-pointer"
+                      >
+                        Chụp lại bước 1
+                      </button>
+                      {manualSameAngleWarn && (
+                        <button
+                          type="button"
+                          onClick={handleForceSubmitUnverified}
+                          disabled={processing}
+                          className="text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300 font-medium underline underline-offset-2 cursor-pointer"
+                        >
+                          Gửi luôn (chờ thầy cô duyệt)
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2.5">
                   <button
                     type="button"
                     onClick={handleOpenCamera}
-                    disabled={!canCapture || cameraStarting}
+                    disabled={!canCapture || cameraStarting || cooldownLeft > 0}
                     className={`w-full min-h-[54px] px-6 py-3.5 rounded-xl font-semibold text-base flex items-center justify-center gap-2.5 transition-all select-none ${
-                      canCapture && !cameraStarting
+                      canCapture && !cameraStarting && cooldownLeft === 0
                         ? isTest
                           ? 'bg-amber-600 hover:bg-amber-700 active:scale-[0.99] text-white cursor-pointer'
                           : 'bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white cursor-pointer'
@@ -1028,6 +1551,13 @@ export function StudentView({ mode }: StudentViewProps) {
                       <>
                         <RefreshCw className="w-5 h-5 animate-spin shrink-0" />
                         <span>{cameraStarting ? 'Đang mở camera...' : 'Đang xử lý...'}</span>
+                      </>
+                    ) : cooldownLeft > 0 ? (
+                      <>
+                        <Clock className="w-5 h-5 shrink-0" />
+                        <span className="tabular-nums">
+                          Vui lòng chờ {cooldownLeft}s trước khi quét tiếp
+                        </span>
                       </>
                     ) : effectiveSession ? (
                       <>
@@ -1189,10 +1719,12 @@ export function StudentView({ mode }: StudentViewProps) {
 
 function OutcomeCard({
   outcome,
+  cooldownLeft,
   onScanNext,
   onClose,
 }: {
   outcome: SubmitOutcome;
+  cooldownLeft: number;
   onScanNext: () => void;
   onClose: () => void;
 }) {
@@ -1202,13 +1734,18 @@ function OutcomeCard({
   const shapeText = f.shape_tags && f.shape_tags.length > 0 ? f.shape_tags.join(' · ') : '';
   const detailText =
     f.detail_tags && f.detail_tags.length > 0 ? f.detail_tags.join(' · ') : '';
+  const scoreText =
+    typeof f.confidence_score === 'number' ? `Độ tin cậy ${f.confidence_score}%` : '';
 
-  const compactSummary = [colorText, shapeText, detailText].filter(Boolean).join(' · ');
+  const compactSummary = [colorText, shapeText, detailText, scoreText]
+    .filter(Boolean)
+    .join(' · ');
 
   const warnings: string[] = [];
   if (f.object_verdict === 'plain_plastic_cup') {
     warnings.push('Từ chối ở bản chính: Nghi ly nhựa trơn');
   }
+  if (f.screen_suspected) warnings.push('Nghi chụp màn hình');
   if (outcome.isDuplicateFlag) warnings.push('Nghi trùng với lượt đã gửi trong ca');
   if (outcome.isOverQuotaFlag) {
     warnings.push(`Vượt sĩ số (${outcome.sessionTotalAfter}/${outcome.maxStudents})`);
@@ -1241,7 +1778,10 @@ function OutcomeCard({
           </div>
           <p className="text-sm text-slate-700 dark:text-slate-300">
             Đã xác nhận mang theo ca/bình · Lớp <strong>{outcome.className}</strong> ·{' '}
-            {formatSessionLabel(outcome.session)}
+            {formatSessionLabel(outcome.session)} ·{' '}
+            <strong>
+              {outcome.status === 'approved' ? 'Đã tự động duyệt' : 'Chờ duyệt'}
+            </strong>
             {f.capture_source === 'file_upload' ? ' · Ảnh tải thử' : ''}
           </p>
         </div>
@@ -1250,14 +1790,17 @@ function OutcomeCard({
           <button
             type="button"
             onClick={onScanNext}
-            className={`min-h-[42px] px-4 py-2 rounded-xl text-white text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+            disabled={cooldownLeft > 0}
+            className={`min-h-[42px] px-4 py-2 rounded-xl text-white text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
               outcome.isTest
                 ? 'bg-amber-600 hover:bg-amber-700'
                 : 'bg-emerald-600 hover:bg-emerald-700'
             }`}
           >
             <Camera className="w-4 h-4" />
-            <span>Quét lượt tiếp theo</span>
+            <span className="tabular-nums">
+              {cooldownLeft > 0 ? `Chờ ${cooldownLeft}s...` : 'Quét lượt tiếp theo'}
+            </span>
           </button>
           <button
             type="button"

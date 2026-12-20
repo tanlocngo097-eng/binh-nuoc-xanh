@@ -61,7 +61,12 @@ export interface BottleFeatures {
   object_verdict?: ObjectVerdict;
   reject_reason?: string | null;
   confidence_note?: string | null;
+  confidence_score?: number;
+  auto_approved?: boolean;
+  liveness_verified?: boolean;
+  screen_suspected?: boolean;
   mask_area_ratio?: number;
+  oval_area_ratio?: number;
 
   // Upgraded foreground-masked features
   bbox_ratio?: number;

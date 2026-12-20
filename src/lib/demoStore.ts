@@ -79,7 +79,12 @@ function buildSeedSubmissions(): Submission[] {
     confidence_note: opts.hasHandle
       ? 'Phát hiện ca/bình có quai cầm hợp lệ.'
       : 'Phát hiện bình nước cá nhân hợp lệ.',
+    confidence_score: 92,
+    auto_approved: true,
+    liveness_verified: !opts.hasHandle,
+    screen_suspected: false,
     mask_area_ratio: 0.32,
+    oval_area_ratio: 0.48,
     bbox_ratio: opts.bboxRatio,
     height_to_width: Number((1 / opts.bboxRatio).toFixed(2)),
     top_width_ratio: opts.isCup ? 0.96 : 0.72,
@@ -313,13 +318,14 @@ export function insertDemoSubmission(payload: {
   features: BottleFeatures;
   is_duplicate_flag: boolean;
   is_over_quota_flag: boolean;
+  status?: SubmissionStatus;
 }): Submission {
   const all = getDemoSubmissions();
   const created: Submission = {
     id: safeId('demo-sub'),
     ...payload,
     features: { ...payload.features, is_test: true },
-    status: 'pending',
+    status: payload.status ?? 'pending',
     created_at: new Date().toISOString(),
   };
   writeJson(DEMO_SUBMISSIONS_KEY, [created, ...all]);

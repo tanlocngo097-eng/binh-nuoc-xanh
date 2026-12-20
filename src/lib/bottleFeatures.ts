@@ -83,15 +83,16 @@ export function classifyColorGroup(r: number, g: number, b: number): ColorGroupK
     return 'gray';
   }
 
-  // Chromatic tones
+  // Chromatic tones in HSL space
   if (h >= 18 && h < 45 && l < 0.36) return 'brown';
   if (h < 15 || h >= 345) return 'red';
   if (h >= 15 && h < 42) return 'orange';
-  if (h >= 42 && h < 68) return 'yellow';
-  if (h >= 68 && h < 160) return 'green';
-  if (h >= 160 && h < 195) return 'teal';
-  if (h >= 195 && h < 258) return 'blue';
-  if (h >= 258 && h < 305) return 'purple';
+  if (h >= 42 && h < 75) return 'yellow';
+  // Explicit green vs teal vs blue separation (75-165 green, 165-185 teal, 185-255 blue)
+  if ((h >= 75 && h < 165) || (g - b >= 22 && g > r + 8 && h >= 60 && h < 172)) return 'green';
+  if (h >= 165 && h < 185) return 'teal';
+  if (h >= 185 && h < 255) return 'blue';
+  if (h >= 255 && h < 305) return 'purple';
   return 'pink';
 }
 
@@ -196,11 +197,85 @@ function summarizeZone(
 /**
  * Pure pixel-array analyzer exported for both browser Canvas extraction and automated unit tests.
  */
-export function analyzeBottlePixels(
+export interface ContourPoint {
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+}
+
+export interface CylinderGuide {
+  x: number; // normalized left edge of upright cylinder body (0..1)
+  y: number; // normalized top edge (0..1)
+  w: number; // normalized width of cylinder body (0..1)
+  h: number; // normalized height (0..1)
+  topCapRatio: number; // < 0.85 hints a tapered bottle cap/neck
+  handleSide: 'left' | 'right' | 'both' | null;
+  handleTop: number; // normalized Y start of handle (0..1)
+  handleHeight: number; // normalized handle height (0..1)
+}
+
+export interface LiveFrameAnalysis {
+  features: BottleFeatures;
+  contour: ContourPoint[];
+  cylinder: CylinderGuide | null;
+}
+
+function traceSmoothContour(
+  mask: Uint8Array,
+  sw: number,
+  sh: number,
+  minY: number,
+  maxY: number
+): ContourPoint[] {
+  const height = maxY - minY + 1;
+  if (height < 6) return [];
+
+  const slices = Math.min(26, Math.max(10, Math.round(height / 4)));
+  const rawLeft: Array<{ x: number; y: number }> = [];
+  const rawRight: Array<{ x: number; y: number }> = [];
+
+  for (let i = 0; i <= slices; i++) {
+    const y = Math.min(sh - 1, Math.max(0, Math.round(minY + (i / slices) * (maxY - minY))));
+    let l = -1;
+    let r = -1;
+    for (let x = 0; x < sw; x++) {
+      if (mask[y * sw + x]) {
+        if (l === -1) l = x;
+        r = x;
+      }
+    }
+    if (l === -1 || r - l < 3) continue;
+    rawLeft.push({ x: l / sw, y: y / sh });
+    rawRight.push({ x: r / sw, y: y / sh });
+  }
+
+  if (rawLeft.length < 4) return [];
+
+  // Gentle 3-tap smoothing so the contour hugs the real bottle/mug curve cleanly
+  const smoothSide = (pts: Array<{ x: number; y: number }>) =>
+    pts.map((p, i) => {
+      if (i === 0 || i === pts.length - 1) return p;
+      const prev = pts[i - 1];
+      const next = pts[i + 1];
+      return {
+        x: prev.x * 0.25 + p.x * 0.5 + next.x * 0.25,
+        y: p.y,
+      };
+    });
+
+  const leftSmooth = smoothSide(rawLeft);
+  const rightSmooth = smoothSide(rawRight);
+  const polygon: ContourPoint[] = [...leftSmooth];
+  for (let i = rightSmooth.length - 1; i >= 0; i--) {
+    polygon.push(rightSmooth[i]);
+  }
+  return polygon;
+}
+
+function analyzeBottlePixelsInternal(
   pixels: Uint8ClampedArray,
   sw: number,
   sh: number
-): BottleFeatures {
+): LiveFrameAnalysis {
   const totalPixels = sw * sh;
   const lum = new Float32Array(totalPixels);
   for (let i = 0; i < totalPixels; i++) {
@@ -282,7 +357,127 @@ export function analyzeBottlePixels(
     bgSpreadSum += colorDistRgb(borderR[i], borderG[i], borderB[i], bgR, bgG, bgB);
   }
   const bgNoise = borderR.length > 0 ? bgSpreadSum / borderR.length : 0;
-  const backgroundIsCluttered = bgNoise > 34;
+  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+  // Relaxed initial clutter threshold — finalized below using foreground-vs-background contrast
+  const rawBackgroundNoiseHigh = bgNoise > 52;
+
+  // Lightweight Moiré striping check (LCD/OLED pixel grid photographed by camera)
+  let moireHits = 0;
+  let moireChecks = 0;
+  for (let y = 4; y < sh - 4; y += 2) {
+    for (let x = 4; x < sw - 4; x += 2) {
+      const p = y * sw + x;
+      const d1h = lum[p] - lum[p - 1];
+      const d2h = lum[p + 1] - lum[p];
+      const d1v = lum[p] - lum[p - sw];
+      const d2v = lum[p + sw] - lum[p];
+      moireChecks += 1;
+      const hOsc = d1h * d2h < 0 && Math.abs(d1h) > 14 && Math.abs(d2h) > 14;
+      const vOsc = d1v * d2v < 0 && Math.abs(d1v) > 14 && Math.abs(d2v) > 14;
+      if (hOsc || vOsc) moireHits += 1;
+    }
+  }
+  const moireScore = moireHits / Math.max(1, moireChecks);
+  const screenSuspected =
+    (bgLum >= 195 && bgNoise <= 18 && moireScore >= 0.08) || moireScore >= 0.16;
+
+  // Detect long parallel straight edge runs ONLY inside the central scan area
+  // (avoids table front edges at the bottom of real desk photos falsely triggering ceiling rejection).
+  let longHorizLines = 0;
+  let lastHorizLineY = -999;
+  const hStart = Math.max(2, Math.floor(sh * 0.16));
+  const hEnd = Math.min(sh - 2, Math.floor(sh * 0.76));
+  for (let y = hStart; y < hEnd; y++) {
+    let run = 0;
+    let bestRun = 0;
+    for (let x = 2; x < sw - 2; x++) {
+      if (grad[y * sw + x] > 38) {
+        run += 1;
+        if (run > bestRun) bestRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    if (bestRun >= sw * 0.62 && y - lastHorizLineY >= 6) {
+      longHorizLines += 1;
+      lastHorizLineY = y;
+    }
+  }
+  let longVertLines = 0;
+  let lastVertLineX = -999;
+  const vStart = Math.max(2, Math.floor(sw * 0.16));
+  const vEnd = Math.min(sw - 2, Math.floor(sw * 0.84));
+  for (let x = vStart; x < vEnd; x++) {
+    let run = 0;
+    let bestRun = 0;
+    for (let y = 2; y < sh - 2; y++) {
+      if (grad[y * sw + x] > 38) {
+        run += 1;
+        if (run > bestRun) bestRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    if (bestRun >= sh * 0.62 && x - lastVertLineX >= 6) {
+      longVertLines += 1;
+      lastVertLineX = x;
+    }
+  }
+  const hasLongParallelLines = longHorizLines >= 3 || longVertLines >= 3;
+
+  // Side-ring luminance/color (mid-height left & right margins outside core object)
+  // Avoids dark desk undersides at the bottom edge of mobile camera frames.
+  const sideR: number[] = [];
+  const sideG: number[] = [];
+  const sideB: number[] = [];
+  const coreR: number[] = [];
+  const coreG: number[] = [];
+  const coreB: number[] = [];
+  const ovalCenterX = sw / 2;
+  const ovalCenterY = sh / 2;
+  const ovalRxSample = sw * 0.40;
+  const ovalRySample = sh * 0.44;
+  for (let y = Math.floor(sh * 0.12); y < Math.floor(sh * 0.86); y++) {
+    for (let x = 0; x < sw; x++) {
+      const idx = (y * sw + x) * 4;
+      if (pixels[idx + 3] < 128) continue;
+      const dx = (x - ovalCenterX) / ovalRxSample;
+      const dy = (y - ovalCenterY) / ovalRySample;
+      const d2 = dx * dx + dy * dy;
+      if (Math.abs(dx) <= 0.48 && Math.abs(dy) <= 0.50) {
+        coreR.push(pixels[idx]);
+        coreG.push(pixels[idx + 1]);
+        coreB.push(pixels[idx + 2]);
+      } else if (d2 >= 0.72 && d2 <= 1.60 && Math.abs(dx) >= 0.62) {
+        sideR.push(pixels[idx]);
+        sideG.push(pixels[idx + 1]);
+        sideB.push(pixels[idx + 2]);
+      }
+    }
+  }
+  const coreMedR = medianNumber(coreR);
+  const coreMedG = medianNumber(coreG);
+  const coreMedB = medianNumber(coreB);
+  const sideMedR = sideR.length > 0 ? medianNumber(sideR) : bgR;
+  const sideMedG = sideG.length > 0 ? medianNumber(sideG) : bgG;
+  const sideMedB = sideB.length > 0 ? medianNumber(sideB) : bgB;
+  const centerVsSideDist = colorDistRgb(
+    coreMedR,
+    coreMedG,
+    coreMedB,
+    sideMedR,
+    sideMedG,
+    sideMedB
+  );
+
+  // Measure color consistency of the core center vs the left/right edges on the same horizontal band
+  let coreConsistencyHits = 0;
+  for (let i = 0; i < coreR.length; i++) {
+    if (colorDistRgb(coreR[i], coreG[i], coreB[i], coreMedR, coreMedG, coreMedB) <= 44) {
+      coreConsistencyHits += 1;
+    }
+  }
+  const coreConsistency = coreConsistencyHits / Math.max(1, coreR.length);
 
   // ------------------------------------------------------------------
   // Step 2: Foreground mask using color distance + Sobel edge boost
@@ -401,8 +596,50 @@ export function analyzeBottlePixels(
   let needsManualReview = false;
   let usedFallbackMask = false;
 
+  // Measure how tightly the connected component is isolated inside the central oval
+  let ovalTotal = 0;
+  let ovalInside = 0;
+  const ovalRx = sw * 0.38;
+  const ovalRy = sh * 0.44;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const dx = (x - centerX) / ovalRx;
+      const dy = (y - centerY) / ovalRy;
+      if (dx * dx + dy * dy <= 1) {
+        ovalTotal += 1;
+        if (mask[y * sw + x]) ovalInside += 1;
+      }
+    }
+  }
+  const ovalAreaRatio = Number((ovalInside / Math.max(1, ovalTotal)).toFixed(3));
+
+  // Border-bleed check: walls, ceilings, desks, wood grain bleed across 3-4 edges
+  let topTouch = 0;
+  let botTouch = 0;
+  let leftTouch = 0;
+  let rightTouch = 0;
+  for (let x = 0; x < sw; x++) {
+    if (mask[x] || mask[sw + x] || mask[2 * sw + x]) topTouch += 1;
+    if (mask[(sh - 1) * sw + x] || mask[(sh - 2) * sw + x] || mask[(sh - 3) * sw + x]) botTouch += 1;
+  }
+  for (let y = 0; y < sh; y++) {
+    if (mask[y * sw] || mask[y * sw + 1] || mask[y * sw + 2]) leftTouch += 1;
+    if (mask[y * sw + (sw - 1)] || mask[y * sw + (sw - 2)] || mask[y * sw + (sw - 3)]) rightTouch += 1;
+  }
+  const topTouchRatio = topTouch / Math.max(1, sw);
+  const botTouchRatio = botTouch / Math.max(1, sw);
+  const leftTouchRatio = leftTouch / Math.max(1, sh);
+  const rightTouchRatio = rightTouch / Math.max(1, sh);
+  const borderTouchCount =
+    (topTouchRatio >= 0.16 ? 1 : 0) +
+    (botTouchRatio >= 0.16 ? 1 : 0) +
+    (leftTouchRatio >= 0.16 ? 1 : 0) +
+    (rightTouchRatio >= 0.16 ? 1 : 0);
+  const edgeSpanRatio =
+    (topTouch + botTouch + leftTouch + rightTouch) / Math.max(1, 2 * sw + 2 * sh);
+
   if (rawMaskCoverage < 0.035 || rawMaskCoverage > 0.94) {
-    // Fallback to center box if background is too messy or bottle fills whole lens
+    // Fallback to center box only for metrics; marked unisolated so ceiling/empty frames are rejected
     usedFallbackMask = true;
     needsManualReview = true;
     reviewReasons.push(
@@ -424,9 +661,352 @@ export function analyzeBottlePixels(
     }
   }
 
-  if (backgroundIsCluttered) {
-    needsManualReview = true;
-    reviewReasons.push('Nền chụp nhiều chi tiết');
+  // Slightly relaxed isolation so a handle or bottle rim touching the dashed oval still passes,
+  // while ceilings/walls/wood planks bleeding across 3-4 edges or long parallel lines remain blocked.
+  const touchesOppositeEdges =
+    (leftTouchRatio >= 0.05 && rightTouchRatio >= 0.05) ||
+    (topTouchRatio >= 0.05 && botTouchRatio >= 0.05);
+  const looksLikeUniformStripes =
+    hasLongParallelLines &&
+    (touchesOppositeEdges || borderTouchCount >= 2 || edgeSpanRatio >= 0.28);
+
+  let isClosedCenterObject =
+    !usedFallbackMask &&
+    borderTouchCount <= 2 &&
+    edgeSpanRatio < 0.48 &&
+    ovalAreaRatio >= 0.10 &&
+    !looksLikeUniformStripes;
+
+  // Cluttered-desk fallback (laptop/keyboard/books/yellow desk behind a real bottle or mug):
+  // If the outer background was too mixed so border-subtraction bled to 3-4 edges,
+  // perform a gentle center-seeded region mask matching the bottle/mug core inside the oval.
+  let usedCenterSeedFallback = false;
+  if (
+    !isClosedCenterObject &&
+    !looksLikeUniformStripes &&
+    globalLumStd >= 14 &&
+    centerVsSideDist >= 26 &&
+    coreConsistency >= 0.28
+  ) {
+    const seedMask = new Uint8Array(totalPixels);
+    const seedRx = sw * 0.42;
+    const seedRy = sh * 0.45;
+    let seedRawCount = 0;
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const dx = (x - centerX) / seedRx;
+        const dy = (y - centerY) / seedRy;
+        if (dx * dx + dy * dy > 1.05) continue;
+        const p = y * sw + x;
+        const idx = p * 4;
+        if (pixels[idx + 3] < 128) continue;
+        const dCore = colorDistRgb(
+          pixels[idx],
+          pixels[idx + 1],
+          pixels[idx + 2],
+          coreMedR,
+          coreMedG,
+          coreMedB
+        );
+        if (dCore <= 54) {
+          seedMask[p] = 1;
+          seedRawCount += 1;
+        }
+      }
+    }
+
+    // Keep largest connected component near the center inside the oval
+    const sVisited = new Uint8Array(totalPixels);
+    const sQueue = new Int32Array(totalPixels);
+    let sBestScore = -1;
+    let sBestPixels: number[] = [];
+    for (let i = 0; i < totalPixels; i++) {
+      if (!seedMask[i] || sVisited[i]) continue;
+      let head = 0;
+      let tail = 0;
+      sQueue[tail++] = i;
+      sVisited[i] = 1;
+      const comp: number[] = [];
+      let sumX = 0;
+      let sumY = 0;
+      while (head < tail) {
+        const cur = sQueue[head++];
+        comp.push(cur);
+        const cy = Math.floor(cur / sw);
+        const cx = cur - cy * sw;
+        sumX += cx;
+        sumY += cy;
+        if (cx > 0 && seedMask[cur - 1] && !sVisited[cur - 1]) {
+          sVisited[cur - 1] = 1;
+          sQueue[tail++] = cur - 1;
+        }
+        if (cx < sw - 1 && seedMask[cur + 1] && !sVisited[cur + 1]) {
+          sVisited[cur + 1] = 1;
+          sQueue[tail++] = cur + 1;
+        }
+        if (cy > 0 && seedMask[cur - sw] && !sVisited[cur - sw]) {
+          sVisited[cur - sw] = 1;
+          sQueue[tail++] = cur - sw;
+        }
+        if (cy < sh - 1 && seedMask[cur + sw] && !sVisited[cur + sw]) {
+          sVisited[cur + sw] = 1;
+          sQueue[tail++] = cur + sw;
+        }
+      }
+      if (comp.length < 24) continue;
+      const meanX = sumX / comp.length;
+      const meanY = sumY / comp.length;
+      const distNorm = Math.hypot((meanX - centerX) / sw, (meanY - centerY) / sh);
+      const sc = comp.length * Math.max(0.15, 1.15 - distNorm * 1.4);
+      if (sc > sBestScore) {
+        sBestScore = sc;
+        sBestPixels = comp;
+      }
+    }
+
+    if (seedRawCount > 0 && sBestPixels.length / Math.max(1, ovalTotal) >= 0.12) {
+      const rebuilt = new Uint8Array(totalPixels);
+      for (const p of sBestPixels) rebuilt[p] = 1;
+      // Fill horizontal interior gaps (logos, text like "Ly Lớn", reflections)
+      for (let y = 1; y < sh - 1; y++) {
+        let first = -1;
+        let last = -1;
+        for (let x = 0; x < sw; x++) {
+          if (rebuilt[y * sw + x]) {
+            if (first === -1) first = x;
+            last = x;
+          }
+        }
+        if (first !== -1 && last - first > 2) {
+          for (let x = first; x <= last; x++) rebuilt[y * sw + x] = 1;
+        }
+      }
+
+      // CRITICAL ANTI-CEILING / ANTI-WALL CHECK:
+      // Count how many of the 4 outer image border strips STILL match the candidate object's color.
+      // A wooden ceiling next to a bright tube light bleeds continuously off TOP, BOTTOM, and LEFT (3 sides!).
+      // A real bottle or mug on a desk/laptop is closed/different from all 4 (or at least 3) outer strips.
+      const bandX = Math.max(3, Math.floor(sw * 0.08));
+      const bandY = Math.max(3, Math.floor(sh * 0.08));
+      const measureEdgeBleed = (x0: number, x1: number, y0: number, y1: number) => {
+        let hit = 0;
+        let tot = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const idx = (y * sw + x) * 4;
+            if (pixels[idx + 3] < 128) continue;
+            tot += 1;
+            if (
+              colorDistRgb(pixels[idx], pixels[idx + 1], pixels[idx + 2], coreMedR, coreMedG, coreMedB) <=
+              58
+            ) {
+              hit += 1;
+            }
+          }
+        }
+        return hit / Math.max(1, tot);
+      };
+      const topBleed = measureEdgeBleed(Math.floor(sw * 0.18), Math.floor(sw * 0.82), 0, bandY);
+      const botBleed = measureEdgeBleed(Math.floor(sw * 0.18), Math.floor(sw * 0.82), sh - bandY, sh);
+      const leftBleed = measureEdgeBleed(0, bandX, Math.floor(sh * 0.16), Math.floor(sh * 0.84));
+      const rightBleed = measureEdgeBleed(sw - bandX, sw, Math.floor(sh * 0.16), Math.floor(sh * 0.84));
+      const bleedSides =
+        (topBleed >= 0.30 ? 1 : 0) +
+        (botBleed >= 0.30 ? 1 : 0) +
+        (leftBleed >= 0.30 ? 1 : 0) +
+        (rightBleed >= 0.30 ? 1 : 0);
+      const oppositeBleed =
+        (topBleed >= 0.25 && botBleed >= 0.25) ||
+        (leftBleed >= 0.25 && rightBleed >= 0.25);
+
+      // Confirm the center-seeded mass actually differs from left/right outer edges AND is bounded
+      let sSideTouch = 0;
+      let sSideTotal = 0;
+      for (let y = Math.floor(sh * 0.18); y < Math.floor(sh * 0.78); y++) {
+        sSideTotal += 2;
+        if (rebuilt[y * sw + 2] || rebuilt[y * sw + 3]) sSideTouch += 1;
+        if (rebuilt[y * sw + sw - 3] || rebuilt[y * sw + sw - 4]) sSideTouch += 1;
+      }
+      if (
+        !oppositeBleed &&
+        bleedSides <= 1 &&
+        sSideTouch / Math.max(1, sSideTotal) < 0.30
+      ) {
+        // Re-attach a disconnected lid/cap directly above the seeded body
+        // (e.g. black cap on a teal bottle, or blue cap separated by a white collar ring)
+        let sMinY = sh;
+        let sMaxY = -1;
+        const sRowW: number[] = [];
+        const sRowC: number[] = [];
+        const sRowL: number[] = [];
+        const sRowR: number[] = [];
+        for (let y = 0; y < sh; y++) {
+          let l = -1;
+          let r = -1;
+          for (let x = 0; x < sw; x++) {
+            if (rebuilt[y * sw + x]) {
+              if (l === -1) l = x;
+              r = x;
+            }
+          }
+          if (l !== -1) {
+            if (y < sMinY) sMinY = y;
+            if (y > sMaxY) sMaxY = y;
+            sRowW.push(r - l + 1);
+            sRowC.push((l + r) / 2);
+            sRowL.push(l);
+            sRowR.push(r);
+          }
+        }
+        const sBodyH = Math.max(1, sMaxY - sMinY + 1);
+        if (sRowW.length >= 6 && sMinY > 4) {
+          const topSlice = Math.max(3, Math.floor(sRowW.length * 0.28));
+          const sTopRefW = medianNumber(sRowW.slice(0, topSlice));
+          const sTopRefC = medianNumber(sRowC.slice(0, topSlice));
+          const sTopRefL = medianNumber(sRowL.slice(0, topSlice));
+          const sTopRefR = medianNumber(sRowR.slice(0, topSlice));
+          const capX0 = Math.max(2, Math.floor(sTopRefL - sTopRefW * 0.08));
+          const capX1 = Math.min(sw - 3, Math.ceil(sTopRefR + sTopRefW * 0.08));
+          const maxCapRise = Math.max(6, Math.round(sBodyH * 0.52));
+          const maxCollarGap = Math.max(4, Math.round(sBodyH * 0.24));
+
+          // Helper: sample local left/right side background for a row band above the body
+          const sampleSideBg = (y: number) => {
+            const sr: number[] = [];
+            const sg: number[] = [];
+            const sb: number[] = [];
+            const padOut = Math.max(12, Math.round(sTopRefW * 0.35));
+            const leftStart = Math.max(0, capX0 - padOut);
+            const leftEnd = Math.max(0, capX0 - 4);
+            const rightStart = Math.min(sw - 1, capX1 + 4);
+            const rightEnd = Math.min(sw - 1, capX1 + padOut);
+            for (let x = leftStart; x < leftEnd; x++) {
+              const i = (y * sw + x) * 4;
+              sr.push(pixels[i]); sg.push(pixels[i + 1]); sb.push(pixels[i + 2]);
+            }
+            for (let x = rightStart; x < rightEnd; x++) {
+              const i = (y * sw + x) * 4;
+              sr.push(pixels[i]); sg.push(pixels[i + 1]); sb.push(pixels[i + 2]);
+            }
+            return sr.length >= 4
+              ? [medianNumber(sr), medianNumber(sg), medianNumber(sb)]
+              : [bgR, bgG, bgB];
+          };
+
+          // First: check if a same-color cap sits directly above a collar ring gap
+          let matchedCapTop = -1;
+          let matchedCapRows: Array<{ y: number; l: number; r: number }> = [];
+          let gapRun = 0;
+          for (let y = sMinY - 1; y >= Math.max(2, sMinY - maxCapRise); y--) {
+            let l = -1;
+            let r = -1;
+            for (let x = capX0; x <= capX1; x++) {
+              const i = (y * sw + x) * 4;
+              if (
+                colorDistRgb(pixels[i], pixels[i + 1], pixels[i + 2], coreMedR, coreMedG, coreMedB) <= 64
+              ) {
+                if (l === -1) l = x;
+                r = x;
+              }
+            }
+            const spanW = l !== -1 ? r - l + 1 : 0;
+            const spanC = l !== -1 ? (l + r) / 2 : sTopRefC;
+            if (
+              l !== -1 &&
+              spanW >= sTopRefW * 0.34 &&
+              spanW <= sTopRefW * 1.12 &&
+              Math.abs(spanC - sTopRefC) <= sTopRefW * 0.22
+            ) {
+              matchedCapRows.push({ y, l, r });
+              matchedCapTop = y;
+              gapRun = 0;
+            } else {
+              gapRun += 1;
+              if (matchedCapTop !== -1 ? gapRun >= 2 : gapRun > maxCollarGap) break;
+            }
+          }
+          if (matchedCapRows.length >= 4) {
+            for (const row of matchedCapRows) {
+              for (let x = row.l; x <= row.r; x++) rebuilt[row.y * sw + x] = 1;
+            }
+            // Bridge the collar ring gap cleanly between body top and cap bottom
+            const capBottom = matchedCapRows[0].y;
+            const fillL = Math.max(capX0, Math.round((sTopRefL + matchedCapRows[0].l) / 2));
+            const fillR = Math.min(capX1, Math.round((sTopRefR + matchedCapRows[0].r) / 2));
+            for (let y = capBottom + 1; y < sMinY; y++) {
+              for (let x = fillL; x <= fillR; x++) rebuilt[y * sw + x] = 1;
+            }
+          } else {
+            // Second: walk upward for a distinct-color lid/cap (e.g. black cap on a teal bottle)
+            let emptyRun = 0;
+            let added = 0;
+            const distinctCapRows: Array<{ y: number; l: number; r: number }> = [];
+            for (let y = sMinY - 1; y >= Math.max(2, sMinY - Math.round(sBodyH * 0.38)); y--) {
+              const [lr, lg, lb] = sampleSideBg(y);
+              let l = -1;
+              let r = -1;
+              for (let x = capX0; x <= capX1; x++) {
+                const i = (y * sw + x) * 4;
+                if (colorDistRgb(pixels[i], pixels[i + 1], pixels[i + 2], lr, lg, lb) >= 42) {
+                  if (l === -1) l = x;
+                  r = x;
+                }
+              }
+              const spanW = l !== -1 ? r - l + 1 : 0;
+              const spanC = l !== -1 ? (l + r) / 2 : sTopRefC;
+              if (
+                l !== -1 &&
+                spanW >= sTopRefW * 0.28 &&
+                spanW <= sTopRefW * 1.06 &&
+                Math.abs(spanC - sTopRefC) <= sTopRefW * 0.18
+              ) {
+                distinctCapRows.push({ y, l, r });
+                emptyRun = 0;
+                added += 1;
+              } else {
+                emptyRun += 1;
+                if (emptyRun >= 2) break;
+              }
+            }
+            if (added >= 4) {
+              for (const row of distinctCapRows) {
+                for (let x = row.l; x <= row.r; x++) rebuilt[row.y * sw + x] = 1;
+              }
+            }
+          }
+        }
+
+        mask = rebuilt;
+        maskCount = 0;
+        let sOvalIn = 0;
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const p = y * sw + x;
+            if (!mask[p]) continue;
+            maskCount += 1;
+            const dx = (x - centerX) / ovalRx;
+            const dy = (y - centerY) / ovalRy;
+            if (dx * dx + dy * dy <= 1) sOvalIn += 1;
+          }
+        }
+        const sOvalRatio = sOvalIn / Math.max(1, ovalTotal);
+        if (sOvalRatio >= 0.12 && sOvalRatio <= 0.92) {
+          usedFallbackMask = false;
+          usedCenterSeedFallback = true;
+          isClosedCenterObject = true;
+          // Clear false border-clutter review warning from the earlier global background pass
+          for (let i = reviewReasons.length - 1; i >= 0; i--) {
+            if (
+              reviewReasons[i] === 'Chụp quá sát hoặc nền trùng màu bình' ||
+              reviewReasons[i] === 'Vật thể mờ hoặc trong suốt, khó tách nền'
+            ) {
+              reviewReasons.splice(i, 1);
+            }
+          }
+          needsManualReview = reviewReasons.length > 0;
+        }
+      }
+    }
   }
 
   // ------------------------------------------------------------------
@@ -506,12 +1086,41 @@ export function analyzeBottlePixels(
   const avgBaseWidth = baseRows > 0 ? baseWidthSum / baseRows : bboxW;
   const topWidthRatio = Number((avgTopWidth / Math.max(1, avgBaseWidth)).toFixed(3));
 
-  // Check left/right asymmetric protrusion relative to lower body cylinder (hint for mug handle or cap loop)
+  // Check left/right outer-wall bump protrusion relative to BOTH upper body (12%-24%)
+  // and lower body (78%-94%) so a straight tapered plastic cup NEVER triggers fake handles,
+  // while both 1-handle mugs AND symmetrical 2-handle cups are cleanly detected.
   const bodyLeft = baseRows > 0 ? baseLeftSum / baseRows : minX;
   const bodyRight = baseRows > 0 ? baseRightSum / baseRows : maxX;
-  const handleEnd = minY + Math.floor(bboxH * 0.72);
+  const upperBandLs: number[] = [];
+  const upperBandRs: number[] = [];
+  const lowerBandLs: number[] = [];
+  const lowerBandRs: number[] = [];
+  for (let y = minY + Math.floor(bboxH * 0.06); y <= Math.min(maxY, minY + Math.floor(bboxH * 0.15)); y++) {
+    let l = -1; let r = -1;
+    for (let x = minX; x <= maxX; x++) if (mask[y * sw + x]) { if (l === -1) l = x; r = x; }
+    if (l !== -1) { upperBandLs.push(l); upperBandRs.push(r); }
+  }
+  for (let y = minY + Math.floor(bboxH * 0.78); y <= Math.min(maxY, minY + Math.floor(bboxH * 0.94)); y++) {
+    let l = -1; let r = -1;
+    for (let x = minX; x <= maxX; x++) if (mask[y * sw + x]) { if (l === -1) l = x; r = x; }
+    if (l !== -1) { lowerBandLs.push(l); lowerBandRs.push(r); }
+  }
+  const upperLeft = upperBandLs.length > 0 ? medianNumber(upperBandLs) : bodyLeft;
+  const upperRight = upperBandRs.length > 0 ? medianNumber(upperBandRs) : bodyRight;
+  const lowerLeft = lowerBandLs.length > 0 ? medianNumber(lowerBandLs) : bodyLeft;
+  const lowerRight = lowerBandRs.length > 0 ? medianNumber(lowerBandRs) : bodyRight;
+  const leftOuterWallRef = Math.min(upperLeft, lowerLeft);
+  const rightOuterWallRef = Math.max(upperRight, lowerRight);
+
+  const handleStart = minY + Math.floor(bboxH * 0.18);
+  const handleEnd = minY + Math.floor(bboxH * 0.74);
   let maxAsymProtrusion = 0;
-  for (let y = minY + Math.floor(bboxH * 0.08); y <= Math.min(maxY, handleEnd); y++) {
+  let maxLeftStick = 0;
+  let maxRightStick = 0;
+  let handleHitMinY = sh;
+  let handleHitMaxY = -1;
+  const bumpVisThresh = Math.max(2, avgBaseWidth * 0.08);
+  for (let y = handleStart; y <= Math.min(maxY, handleEnd); y++) {
     let l = -1;
     let r = -1;
     for (let x = minX; x <= maxX; x++) {
@@ -521,20 +1130,256 @@ export function analyzeBottlePixels(
       }
     }
     if (l === -1) continue;
-    const leftStick = Math.max(0, bodyLeft - l);
-    const rightStick = Math.max(0, r - bodyRight);
+    const leftStick = Math.max(0, leftOuterWallRef - l);
+    const rightStick = Math.max(0, r - rightOuterWallRef);
+    if (leftStick > maxLeftStick) maxLeftStick = leftStick;
+    if (rightStick > maxRightStick) maxRightStick = rightStick;
+    if (leftStick >= bumpVisThresh || rightStick >= bumpVisThresh) {
+      if (y < handleHitMinY) handleHitMinY = y;
+      if (y > handleHitMaxY) handleHitMaxY = y;
+    }
     const asym = Math.abs(leftStick - rightStick) / Math.max(1, avgBaseWidth);
     if (asym > maxAsymProtrusion) maxAsymProtrusion = asym;
   }
 
   const sideProtrusionScore = Number(maxAsymProtrusion.toFixed(3));
-  // Generous handle detection: prioritize mugs/ca có quai as valid containers
-  const hasHandleHint = !usedFallbackMask && sideProtrusionScore >= 0.16;
+  const leftStickRatio = maxLeftStick / Math.max(1, avgBaseWidth);
+  const rightStickRatio = maxRightStick / Math.max(1, avgBaseWidth);
+  // Support BOTH 1-handle mugs/ca AND 2-handle cups (symmetrical outer bumps in the middle band)
+  const hasTwoHandles =
+    !usedFallbackMask &&
+    leftStickRatio >= 0.14 &&
+    rightStickRatio >= 0.14 &&
+    Math.abs(leftStickRatio - rightStickRatio) <= 0.16 &&
+    Math.max(leftStickRatio, rightStickRatio) <= Math.min(leftStickRatio, rightStickRatio) * 1.6;
+  const hasOneHandle =
+    !usedFallbackMask &&
+    !hasTwoHandles &&
+    sideProtrusionScore >= 0.14 &&
+    Math.min(leftStickRatio, rightStickRatio) <= 0.16;
+  const hasHandleHint = hasOneHandle || hasTwoHandles;
+  const handleSide: 'left' | 'right' | 'both' | null = hasTwoHandles
+    ? 'both'
+    : hasOneHandle
+    ? maxRightStick >= maxLeftStick
+      ? 'right'
+      : 'left'
+    : null;
   const isCupHint =
     !usedFallbackMask &&
     !hasHandleHint &&
     bboxRatio >= 0.68 &&
     topWidthRatio >= 0.9;
+
+  // Measure body-top width (below narrow screw cap) vs bottom base width to detect tapered disposable plastic cups
+  const bodyTopStart = minY + Math.floor(bboxH * 0.18);
+  const bodyTopEnd = minY + Math.max(Math.floor(bboxH * 0.18) + 1, Math.floor(bboxH * 0.36));
+  const baseCheckStart = minY + Math.floor(bboxH * 0.80);
+  const baseCheckEnd = minY + Math.max(Math.floor(bboxH * 0.80) + 1, Math.floor(bboxH * 0.95));
+  let bodyTopWSum = 0;
+  let bodyTopCnt = 0;
+  let baseCheckWSum = 0;
+  let baseCheckCnt = 0;
+  for (let y = bodyTopStart; y <= Math.min(maxY, bodyTopEnd); y++) {
+    if (rowCounts[y] > 0) {
+      bodyTopWSum += rowCounts[y];
+      bodyTopCnt += 1;
+    }
+  }
+  for (let y = baseCheckStart; y <= Math.min(maxY, baseCheckEnd); y++) {
+    if (rowCounts[y] > 0) {
+      baseCheckWSum += rowCounts[y];
+      baseCheckCnt += 1;
+    }
+  }
+  const avgBodyTopW = bodyTopCnt > 0 ? bodyTopWSum / bodyTopCnt : avgTopWidth;
+  const avgBaseCheckW = baseCheckCnt > 0 ? baseCheckWSum / baseCheckCnt : avgBaseWidth;
+  const baseToTopBodyRatio = Number((avgBaseCheckW / Math.max(1, avgBodyTopW)).toFixed(3));
+
+  // Check for a clear horizontal lid/collar seam line inside 10%-30% of container height
+  // (uses vertical luminance jump so rounded rim silhouettes don't falsely trigger a lid seam).
+  let hasLidSeamLine = false;
+  const seamY0 = Math.max(1, minY + Math.floor(bboxH * 0.10));
+  const seamY1 = Math.min(sh - 2, minY + Math.floor(bboxH * 0.30));
+  for (let y = seamY0; y <= Math.min(maxY - 1, seamY1); y++) {
+    let strongCount = 0;
+    let totalInRow = 0;
+    for (let x = minX; x <= maxX; x++) {
+      const p = y * sw + x;
+      if (!mask[p]) continue;
+      totalInRow += 1;
+      if (Math.abs(lum[p + sw] - lum[p - sw]) > 22) strongCount += 1;
+    }
+    if (totalInRow >= 8 && strongCount / totalInRow >= 0.42) {
+      hasLidSeamLine = true;
+      break;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Step 3b: Dual-shape validation:
+  //   (1) Upright cylinder bottle/tumbler
+  //   (2) Upright mug/ca with 1 or 2 handles (allowing gentle downward phone perspective)
+  // Rejects slanted/lumpy backpacks & bags.
+  // ------------------------------------------------------------------
+  const cylY0 = minY + Math.floor(bboxH * 0.20);
+  const cylY1 = minY + Math.floor(bboxH * 0.92);
+  const sampleYs: number[] = [];
+  const sampleLs: number[] = [];
+  const sampleRs: number[] = [];
+  const sampleWs: number[] = [];
+  const sampleMids: number[] = [];
+  for (let y = cylY0; y <= cylY1; y++) {
+    let l = -1;
+    let r = -1;
+    for (let x = minX; x <= maxX; x++) {
+      if (mask[y * sw + x]) {
+        if (l === -1) l = x;
+        r = x;
+      }
+    }
+    if (l === -1 || r - l < 4) continue;
+    sampleYs.push(y);
+    sampleLs.push(l);
+    sampleRs.push(r);
+    sampleWs.push(r - l + 1);
+    sampleMids.push((l + r) / 2);
+  }
+
+  const computeSlope = (xs: number[], ys: number[]) => {
+    const n = xs.length;
+    if (n < 4) return 0;
+    let sx = 0;
+    let sy = 0;
+    for (let i = 0; i < n; i++) {
+      sx += xs[i];
+      sy += ys[i];
+    }
+    const mx = sx / n;
+    const my = sy / n;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < n; i++) {
+      num += (xs[i] - mx) * (ys[i] - my);
+      den += (xs[i] - mx) * (xs[i] - mx);
+    }
+    return den > 0 ? num / den : 0;
+  };
+  const computeStd = (arr: number[]) => {
+    if (arr.length < 3) return 0;
+    let sum = 0;
+    for (const v of arr) sum += v;
+    const m = sum / arr.length;
+    let vSum = 0;
+    for (const v of arr) vSum += (v - m) * (v - m);
+    return Math.sqrt(vSum / arr.length);
+  };
+
+  const medianBodyW = sampleWs.length > 0 ? medianNumber(sampleWs) : Math.max(1, avgBaseWidth);
+  const leftSlope = computeSlope(sampleYs, sampleLs);
+  const rightSlope = computeSlope(sampleYs, sampleRs);
+  const midSlope = computeSlope(sampleYs, sampleMids);
+  const bestWallSlope = Math.min(Math.abs(leftSlope), Math.abs(rightSlope));
+  const bestWallStdNorm =
+    Math.min(computeStd(sampleLs), computeStd(sampleRs)) / Math.max(1, medianBodyW);
+  const bodyWidthStdNorm = computeStd(sampleWs) / Math.max(1, medianBodyW);
+  const solidityRatio = maskCount / Math.max(1, bboxW * bboxH);
+  const isAspectOk = bboxRatio >= 0.24 && bboxRatio <= 1.25;
+  const isTopBottomOk = topWidthRatio >= 0.40 && topWidthRatio <= 1.48;
+
+  // Compare horizontal center of the top rim vs bottom base (ignores mug handle protrusion in the middle!)
+  const rimRows = sampleMids.slice(0, Math.max(2, Math.floor(sampleMids.length * 0.2)));
+  const baseRowsM = sampleMids.slice(Math.floor(sampleMids.length * 0.8));
+  const meanOf = (arr: number[]) =>
+    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+  const upperMidX = meanOf(rimRows);
+  const lowerMidX = meanOf(baseRowsM);
+  const rimToBaseShift = Math.abs(upperMidX - lowerMidX) / Math.max(1, bboxH);
+
+  // Measure the handle-free side wall separately so mugs with a side handle stay valid even viewed slightly from above
+  const twoHandleWallSpan = Math.max(1, bboxH * 0.76);
+  const twoHandleWallSlope = Math.min(
+    Math.abs(lowerLeft - upperLeft) / twoHandleWallSpan,
+    Math.abs(lowerRight - upperRight) / twoHandleWallSpan
+  );
+  const oppositeWallSlope = hasTwoHandles
+    ? twoHandleWallSlope
+    : hasOneHandle
+    ? handleSide === 'right'
+      ? Math.abs(leftSlope)
+      : Math.abs(rightSlope)
+    : bestWallSlope;
+  const oppositeWallStdNorm = hasOneHandle
+    ? (handleSide === 'right' ? computeStd(sampleLs) : computeStd(sampleRs)) /
+      Math.max(1, medianBodyW)
+    : bestWallStdNorm;
+
+  // Shape 1: Upright cylinder bottle / tumbler (no handle)
+  const isUprightBottleShape =
+    !hasHandleHint &&
+    !usedFallbackMask &&
+    sampleYs.length >= 6 &&
+    isAspectOk &&
+    isTopBottomOk &&
+    rimToBaseShift <= 0.14 &&
+    oppositeWallSlope <= 0.16 &&
+    oppositeWallStdNorm <= 0.085 &&
+    Math.abs(midSlope) <= 0.14 &&
+    Math.abs(leftSlope) <= 0.26 &&
+    Math.abs(rightSlope) <= 0.26 &&
+    bodyWidthStdNorm <= 0.20 &&
+    solidityRatio >= 0.68;
+
+  // Shape 2: Upright mug / cup with 1 side handle OR 2 symmetrical side handles
+  // Allows slight downward perspective (e.g. mug photographed on floor/desk from ~20° above),
+  // while still rejecting leaning/diagonal backpacks (huge midSlope/rimToBaseShift or non-returning base flare).
+  const isHandledMugShape =
+    hasHandleHint &&
+    !usedFallbackMask &&
+    sampleYs.length >= 6 &&
+    isAspectOk &&
+    isTopBottomOk &&
+    rimToBaseShift <= (hasTwoHandles ? 0.14 : 0.16) &&
+    oppositeWallSlope <= 0.16 &&
+    oppositeWallStdNorm <= (hasTwoHandles ? 0.16 : 0.095) &&
+    Math.abs(midSlope) <= (hasTwoHandles ? 0.16 : 0.24) &&
+    bodyWidthStdNorm <= (hasTwoHandles ? 0.44 : 0.26) &&
+    solidityRatio >= (hasTwoHandles ? 0.56 : 0.58);
+
+  const isUprightCylinder = isUprightBottleShape || isHandledMugShape;
+
+  // Tight cylinder body horizontal bounds (excluding handle protrusion(s) for crisp drawing)
+  const cylLeftPx =
+    handleSide === 'left' || handleSide === 'both'
+      ? Math.max(minX, Math.round(hasTwoHandles ? (upperLeft + lowerLeft) / 2 : bodyLeft))
+      : sampleLs.length > 0
+      ? Math.round(medianNumber(sampleLs))
+      : minX;
+  const cylRightPx =
+    handleSide === 'right' || handleSide === 'both'
+      ? Math.min(maxX, Math.round(hasTwoHandles ? (upperRight + lowerRight) / 2 : bodyRight))
+      : sampleRs.length > 0
+      ? Math.round(medianNumber(sampleRs))
+      : maxX;
+  const cylW = Math.max(4, cylRightPx - cylLeftPx + 1);
+  const resolvedHandleTop =
+    handleHitMaxY > handleHitMinY ? handleHitMinY / sh : (minY + bboxH * 0.24) / sh;
+  const resolvedHandleHeight =
+    handleHitMaxY > handleHitMinY
+      ? Math.max(0.08, (handleHitMaxY - handleHitMinY + 1) / sh)
+      : (bboxH * 0.44) / sh;
+  const cylinderGuide: CylinderGuide | null = isUprightCylinder
+    ? {
+        x: cylLeftPx / sw,
+        y: minY / sh,
+        w: cylW / sw,
+        h: bboxH / sh,
+        topCapRatio: topWidthRatio,
+        handleSide,
+        handleTop: resolvedHandleTop,
+        handleHeight: resolvedHandleHeight,
+      }
+    : null;
 
   const shapeTags: string[] = [];
   if (bboxRatio <= 0.44) {
@@ -547,7 +1392,8 @@ export function analyzeBottlePixels(
     shapeTags.push('Bè/Ngắn');
   }
   if (!usedFallbackMask && topWidthRatio < 0.82) shapeTags.push('Cổ thon');
-  if (hasHandleHint) shapeTags.push('Có quai cầm');
+  if (hasTwoHandles) shapeTags.push('Có 2 quai cầm');
+  else if (hasOneHandle) shapeTags.push('Có quai cầm');
 
   // ------------------------------------------------------------------
   // Step 4: Measure color, 3 vertical zones & texture STRICTLY inside mask
@@ -642,9 +1488,30 @@ export function analyzeBottlePixels(
   const specularRatio = specularCount / Math.max(1, internalSampleCount);
   const avgBgDistInside = bgSimilaritySum / denom;
 
-  if (!usedFallbackMask && avgBgDistInside < 42 && primaryKey === classifyColorGroup(bgR, bgG, bgB)) {
+  // Only flag background clutter gently; never block normal desk/laptop backgrounds
+  const backgroundIsCluttered =
+    !usedCenterSeedFallback && rawBackgroundNoiseHigh && avgBgDistInside < 42;
+  if (backgroundIsCluttered) {
+    needsManualReview = true;
+    reviewReasons.push('Nền chụp nhiều chi tiết');
+  }
+
+  if (
+    !usedFallbackMask &&
+    !usedCenterSeedFallback &&
+    avgBgDistInside < 36 &&
+    primaryKey === classifyColorGroup(bgR, bgG, bgB)
+  ) {
     needsManualReview = true;
     reviewReasons.push('Màu bình gần giống nền hoặc bán trong suốt');
+  }
+
+  // Soft warning only (never hard-block real users) for possible phone/laptop screen recapture
+  if (screenSuspected) {
+    needsManualReview = true;
+    if (!reviewReasons.includes('Nghi chụp màn hình')) {
+      reviewReasons.push('Nghi chụp màn hình');
+    }
   }
 
   const detailTags: string[] = [];
@@ -666,7 +1533,7 @@ export function analyzeBottlePixels(
   };
 
   // ------------------------------------------------------------------
-  // Step 4b: Object acceptance filter (empty frame vs plain cup vs valid)
+  // Step 4b: Object isolation + acceptance filter + confidence score (0-100)
   // ------------------------------------------------------------------
   const isNeutralPale = (k: ColorGroupKey) => k === 'white' || k === 'gray';
   const allZonesNeutralPale =
@@ -674,39 +1541,102 @@ export function analyzeBottlePixels(
     isNeutralPale(colorZones.middle.key) &&
     isNeutralPale(colorZones.bottom.key);
 
-  const isEmptyFrame =
+  const isBlankOrFaint =
     (globalLumStd < 11 && globalEdgeRatio < 0.015) ||
     rawMaskCoverage < 0.045 ||
     (rawMaskCoverage < 0.08 && globalEdgeRatio < 0.02) ||
     (usedFallbackMask && rawMaskCoverage > 0.94 && globalLumStd < 14 && globalEdgeRatio < 0.02) ||
     (!usedFallbackMask && avgBgDistInside < 26 && detailDensity < 0.015 && insideLumStd < 12);
 
-  // Plain disposable plastic cup heuristic:
-  // pale white/clear + low saturation + no handle + no colored cap/sleeve + no tapered bottle neck + plain surface
-  const isPlainPlasticCup =
-    !isEmptyFrame &&
+  // Reject ceilings, walls, desks, tiled floors or any unisolated mass touching all edges
+  const isUnisolatedPlane = !isBlankOrFaint && !isClosedCenterObject;
+
+  // Lid & bottom-vs-top taper checks to prevent disposable/open plastic cups from passing as bottles
+  const hasLidHint =
+    topWidthRatio < 0.86 ||
+    hasLidSeamLine ||
+    colorZones.top.key !== colorZones.middle.key;
+
+  const isTaperedCupShape =
+    !isBlankOrFaint &&
+    !isUnisolatedPlane &&
+    isUprightCylinder &&
     !hasHandleHint &&
-    (primaryKey === 'white' || (primaryKey === 'gray' && avgLightness >= 0.66)) &&
-    avgLightness >= 0.66 &&
-    avgSaturation <= 0.22 &&
-    allZonesNeutralPale &&
-    topWidthRatio >= 0.9 &&
-    detailDensity < 0.11 &&
-    bboxRatio >= 0.44 &&
-    bboxRatio <= 1.25;
+    baseToTopBodyRatio < 0.78;
+
+  const isOpenNoLidCup =
+    !isBlankOrFaint &&
+    !isUnisolatedPlane &&
+    isUprightCylinder &&
+    !hasHandleHint &&
+    !isTaperedCupShape &&
+    !hasLidHint &&
+    bboxRatio >= 0.36;
+
+  // Plain disposable plastic cup heuristic (white/pale low-detail cup OR tapered bottom-narrower cup OR lidless cup)
+  const isPlainPlasticCup =
+    !isBlankOrFaint &&
+    !isUnisolatedPlane &&
+    !hasHandleHint &&
+    (isTaperedCupShape ||
+      ((primaryKey === 'white' || (primaryKey === 'gray' && avgLightness >= 0.66)) &&
+        avgLightness >= 0.66 &&
+        avgSaturation <= 0.22 &&
+        allZonesNeutralPale &&
+        topWidthRatio >= 0.9 &&
+        detailDensity < 0.11 &&
+        bboxRatio >= 0.44 &&
+        bboxRatio <= 1.25));
 
   let objectVerdict: ObjectVerdict = 'valid_container';
   let rejectReason: string | null = null;
   let confidenceNote: string | null = null;
+  let effectiveHasHandle = hasHandleHint;
+  let effectiveShapeTags = shapeTags;
 
-  if (isEmptyFrame) {
+  if (isBlankOrFaint) {
     objectVerdict = 'empty_frame';
     rejectReason =
       'Không phát hiện bình hoặc ca nước trong khung hình, vui lòng chụp lại gần hơn';
     confidenceNote = `Vùng vật thể nhỏ/mờ (độ phủ ${Math.round(rawMaskCoverage * 100)}%, độ tương phản ${Math.round(globalLumStd)}).`;
     needsManualReview = true;
+    effectiveHasHandle = false;
+    effectiveShapeTags = ['Không rõ vật thể'];
     if (!reviewReasons.includes('Khung hình trống hoặc quá mờ')) {
       reviewReasons.push('Khung hình trống hoặc quá mờ');
+    }
+  } else if (isUnisolatedPlane) {
+    objectVerdict = 'empty_frame';
+    rejectReason =
+      'Chưa thấy vật thể rõ ràng — hãy đưa bình hoặc ca nước vào giữa khung';
+    confidenceNote = hasLongParallelLines
+      ? 'Phát hiện đường thẳng kéo dài (như trần nhà/vân gỗ/khe gạch), không phải khối bình/ca.'
+      : 'Vật thể không tách biệt khỏi viền khung (có thể là tường, trần nhà hoặc mặt bàn).';
+    needsManualReview = true;
+    effectiveHasHandle = false;
+    effectiveShapeTags = ['Không tách biệt khỏi nền'];
+    if (!reviewReasons.includes('Chưa thấy vật thể khép kín ở giữa khung')) {
+      reviewReasons.push('Chưa thấy vật thể khép kín ở giữa khung');
+    }
+  } else if (!isUprightCylinder) {
+    objectVerdict = 'empty_frame';
+    rejectReason =
+      'Vật thể chưa đúng dáng trụ đứng của bình hoặc ca có quai — hãy đặt thẳng đứng';
+    confidenceNote = `Dáng vật thể chưa thẳng/cân đối (độ nghiêng ${Math.abs(midSlope).toFixed(2)}, độ đầy ${Math.round(solidityRatio * 100)}%).`;
+    needsManualReview = true;
+    effectiveHasHandle = false;
+    effectiveShapeTags = ['Không đúng dáng bình/ca'];
+    if (!reviewReasons.includes('Chưa đúng dáng trụ đứng của bình/ca')) {
+      reviewReasons.push('Chưa đúng dáng trụ đứng của bình/ca');
+    }
+  } else if (isTaperedCupShape) {
+    objectVerdict = 'plain_plastic_cup';
+    rejectReason =
+      'Đáy nhỏ hơn miệng (nghi ly nhựa dùng 1 lần) — vui lòng dùng bình có nắp hoặc ca có quai';
+    confidenceNote = `Tỷ lệ đáy/miệng ${Math.round(baseToTopBodyRatio * 100)}% (đáy hẹp hơn miệng như ly nhựa).`;
+    needsManualReview = true;
+    if (!reviewReasons.includes('Đáy nhỏ hơn miệng (nghi ly nhựa)')) {
+      reviewReasons.push('Đáy nhỏ hơn miệng (nghi ly nhựa)');
     }
   } else if (isPlainPlasticCup) {
     objectVerdict = 'plain_plastic_cup';
@@ -718,10 +1648,20 @@ export function analyzeBottlePixels(
     if (!reviewReasons.includes('Nghi ly nhựa trơn/không quai')) {
       reviewReasons.push('Nghi ly nhựa trơn/không quai');
     }
-  } else if (hasHandleHint) {
+  } else if (isOpenNoLidCup) {
+    objectVerdict = 'plain_plastic_cup';
+    rejectReason =
+      'Chưa thấy nắp bình — vui lòng đậy nắp vào rồi chụp lại để tránh nhầm với ly nhựa';
+    confidenceNote = 'Vật thể hình trụ không có quai và chưa phát hiện nắp/cổ bình rõ ràng.';
+    needsManualReview = true;
+    if (!reviewReasons.includes('Chưa đậy nắp bình')) {
+      reviewReasons.push('Chưa đậy nắp bình');
+    }
+  } else if (effectiveHasHandle) {
     objectVerdict = 'valid_container';
-    confidenceNote = 'Phát hiện ca/bình có quai cầm hợp lệ.';
-    // Handled mugs/cups are explicitly valid — avoid flagging them as needing manual review purely for shape
+    confidenceNote = hasTwoHandles
+      ? 'Phát hiện ca/bình có 2 quai cầm hai bên hợp lệ.'
+      : 'Phát hiện ca/bình có quai cầm hợp lệ.';
   } else {
     objectVerdict = 'valid_container';
     confidenceNote =
@@ -729,6 +1669,33 @@ export function analyzeBottlePixels(
         ? 'Phát hiện bình nước có cấu trúc cổ/nắp rõ.'
         : 'Phát hiện vật dụng đựng nước hợp lệ.';
   }
+
+  // Compute confidence score (0-100) for auto-approval gating (>= 70 and no warnings -> approved)
+  let confidenceScore = 0;
+  const effectiveOvalScore = usedCenterSeedFallback ? 0.5 : ovalAreaRatio;
+  if (isClosedCenterObject) confidenceScore += 35;
+  if (effectiveOvalScore >= 0.14 && effectiveOvalScore <= 0.90) confidenceScore += 20;
+  else if (effectiveOvalScore >= 0.10 && effectiveOvalScore <= 0.96) confidenceScore += 10;
+
+  if (avgBgDistInside >= 60 || (usedCenterSeedFallback && centerVsSideDist >= 42)) confidenceScore += 15;
+  else if (avgBgDistInside >= 42 || (usedCenterSeedFallback && centerVsSideDist >= 26)) confidenceScore += 10;
+
+  const hasDistinctZones =
+    colorZones.top.key !== colorZones.middle.key ||
+    colorZones.middle.key !== colorZones.bottom.key;
+
+  if (effectiveHasHandle) confidenceScore += 20;
+  else if (!usedFallbackMask && topWidthRatio < 0.84) confidenceScore += 20;
+  else if (detailDensity >= 0.08 || hasDistinctZones) confidenceScore += 15;
+  else confidenceScore += 10;
+
+  if (!backgroundIsCluttered) confidenceScore += 10;
+  else confidenceScore -= 15;
+
+  if (objectVerdict === 'empty_frame') confidenceScore = Math.min(confidenceScore, 25);
+  else if (objectVerdict === 'plain_plastic_cup') confidenceScore = Math.min(confidenceScore, 35);
+
+  confidenceScore = Math.max(0, Math.min(100, Math.round(confidenceScore)));
 
   // ------------------------------------------------------------------
   // Step 5: Compute cropped 64-bit dHash (full bottle bbox + middle torso)
@@ -751,26 +1718,45 @@ export function analyzeBottlePixels(
   const dhash64 = computeDHashFromCrop(pixels, sw, sh, fullCrop);
   const dhashBody = computeDHashFromCrop(pixels, sw, sh, bodyCrop);
 
-  const maskAreaRatio = Number(rawMaskCoverage.toFixed(3));
+  const rawMaskCoverageFinal = usedCenterSeedFallback
+    ? maskCount / Math.max(1, totalPixels)
+    : rawMaskCoverage;
+  const ovalAreaRatioFinal = usedCenterSeedFallback
+    ? Number((() => {
+        let count = 0;
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const dx = (x - centerX) / ovalRx;
+            const dy = (y - centerY) / ovalRy;
+            if (dx * dx + dy * dy <= 1 && mask[y * sw + x]) count += 1;
+          }
+        }
+        return count / Math.max(1, ovalTotal);
+      })().toFixed(3))
+    : ovalAreaRatio;
+  const maskAreaRatio = Number(rawMaskCoverageFinal.toFixed(3));
 
-  return {
+  const features: BottleFeatures = {
     object_verdict: objectVerdict,
     reject_reason: rejectReason,
     confidence_note: confidenceNote,
+    confidence_score: confidenceScore,
+    screen_suspected: screenSuspected,
     mask_area_ratio: maskAreaRatio,
+    oval_area_ratio: ovalAreaRatioFinal,
 
     bbox_ratio: bboxRatio,
     height_to_width: heightToWidth,
     top_width_ratio: topWidthRatio,
-    side_protrusion_score: sideProtrusionScore,
-    shape_tags: shapeTags,
+    side_protrusion_score: effectiveHasHandle ? sideProtrusionScore : 0,
+    shape_tags: effectiveShapeTags,
     color_primary: primaryKey,
     color_primary_label: primaryBucket.label,
     color_primary_hex: primaryBucket.hex,
     color_coverage: primaryCoverage,
     color_saturation: avgSaturation,
     color_zones: colorZones,
-    has_handle_hint: hasHandleHint,
+    has_handle_hint: effectiveHasHandle,
     is_cup_hint: isCupHint,
     needs_manual_review: needsManualReview,
     review_reasons: reviewReasons,
@@ -796,23 +1782,86 @@ export function analyzeBottlePixels(
     extracted_at: new Date().toISOString(),
     algorithm: 'canvas-masked-v2',
   };
+
+  // Only emit a real live cylinder & contour when an actual upright bottle/mug is detected
+  const isValidLiveShape =
+    objectVerdict === 'valid_container' && isClosedCenterObject && isUprightCylinder;
+  const contour = isValidLiveShape
+    ? traceSmoothContour(mask, sw, sh, minY, maxY)
+    : [];
+
+  return {
+    features,
+    contour,
+    cylinder: isValidLiveShape ? cylinderGuide : null,
+  };
 }
 
 /**
- * Capture and analyze the current frame of a live camera <video> element,
- * immediately wiping the temporary Canvas buffer afterward.
+ * Pure pixel-array analyzer exported for both browser Canvas extraction and automated unit tests.
  */
-export function extractBottleFeaturesFromVideo(video: HTMLVideoElement): BottleFeatures {
+export function analyzeBottlePixels(
+  pixels: Uint8ClampedArray,
+  sw: number,
+  sh: number
+): BottleFeatures {
+  return analyzeBottlePixelsInternal(pixels, sw, sh).features;
+}
+
+/**
+ * Compute the exact source crop rectangle matching CSS `object-cover` so the live contour
+ * drawn over the <video> aligns 1:1 with the pixels shown on the user's screen.
+ */
+function computeCoverCrop(
+  natW: number,
+  natH: number,
+  displayW: number,
+  displayH: number
+): { sx: number; sy: number; sWidth: number; sHeight: number } {
+  if (displayW <= 0 || displayH <= 0) {
+    return { sx: 0, sy: 0, sWidth: natW, sHeight: natH };
+  }
+  const srcRatio = natW / natH;
+  const dstRatio = displayW / displayH;
+  if (srcRatio > dstRatio) {
+    const sWidth = natH * dstRatio;
+    return {
+      sx: (natW - sWidth) / 2,
+      sy: 0,
+      sWidth,
+      sHeight: natH,
+    };
+  }
+  const sHeight = natW / dstRatio;
+  return {
+    sx: 0,
+    sy: (natH - sHeight) / 2,
+    sWidth: natW,
+    sHeight,
+  };
+}
+
+/**
+ * Capture and analyze the visible region of a live camera <video> element, returning
+ * both BottleFeatures and the real traced silhouette contour aligned to the preview box.
+ * Immediately wipes the temporary Canvas buffer afterward.
+ */
+export function extractLiveFrameWithContour(
+  video: HTMLVideoElement,
+  displayW = 0,
+  displayH = 0
+): LiveFrameAnalysis {
   const natW = video.videoWidth;
   const natH = video.videoHeight;
   if (!natW || !natH) {
     throw new Error('Camera chưa sẵn sàng, vui lòng thử lại.');
   }
 
+  const crop = computeCoverCrop(natW, natH, displayW, displayH);
   const maxDim = 192;
-  const scale = Math.min(1, maxDim / Math.max(natW, natH));
-  const sw = Math.max(24, Math.round(natW * scale));
-  const sh = Math.max(24, Math.round(natH * scale));
+  const scale = Math.min(1, maxDim / Math.max(crop.sWidth, crop.sHeight));
+  const sw = Math.max(24, Math.round(crop.sWidth * scale));
+  const sh = Math.max(24, Math.round(crop.sHeight * scale));
 
   const analysisCanvas = document.createElement('canvas');
   analysisCanvas.width = sw;
@@ -822,15 +1871,27 @@ export function extractBottleFeaturesFromVideo(video: HTMLVideoElement): BottleF
     if (!ctx) {
       throw new Error('Trình duyệt không hỗ trợ xử lý hình ảnh.');
     }
-    ctx.drawImage(video, 0, 0, sw, sh);
+    ctx.drawImage(video, crop.sx, crop.sy, crop.sWidth, crop.sHeight, 0, 0, sw, sh);
     const imageData = ctx.getImageData(0, 0, sw, sh);
-    return analyzeBottlePixels(imageData.data, sw, sh);
+    return analyzeBottlePixelsInternal(imageData.data, sw, sh);
   } finally {
     const ctx = analysisCanvas.getContext('2d');
     ctx?.clearRect(0, 0, analysisCanvas.width, analysisCanvas.height);
     analysisCanvas.width = 0;
     analysisCanvas.height = 0;
   }
+}
+
+/**
+ * Capture and analyze the current frame of a live camera <video> element,
+ * immediately wiping the temporary Canvas buffer afterward.
+ */
+export function extractBottleFeaturesFromVideo(
+  video: HTMLVideoElement,
+  displayW = 0,
+  displayH = 0
+): BottleFeatures {
+  return extractLiveFrameWithContour(video, displayW, displayH).features;
 }
 
 export async function extractBottleFeaturesFromFile(file: File): Promise<BottleFeatures> {
@@ -1001,78 +2062,66 @@ export interface LiveScanHint {
  */
 export function evaluateLiveScanFrame(features: BottleFeatures): LiveScanHint {
   const maskRatio = features.mask_area_ratio ?? features.mask_coverage ?? 0;
+  const ovalRatio = features.oval_area_ratio ?? maskRatio;
   const bboxRatio = features.bbox_ratio ?? features.aspect_ratio ?? 0;
-  const topWidthRatio = features.top_width_ratio ?? 1;
-  const detailDensity = features.detail_density ?? 0;
   const reasons = features.review_reasons ?? [];
 
   if (features.object_verdict === 'empty_frame') {
+    const isNotCylinder = reasons.includes('Chưa đúng dáng trụ đứng của bình/ca');
+    const isUnisolated = reasons.includes('Chưa thấy vật thể khép kín ở giữa khung');
     return {
       state: 'empty',
-      message: 'Vùng này là khoảng trống, chưa thấy bình hoặc ca nước',
+      message: isNotCylinder
+        ? 'Chưa đúng dáng trụ đứng của bình/ca — hãy đặt bình hoặc ca thẳng đứng'
+        : isUnisolated
+        ? 'Chưa thấy viền bình/ca rõ ràng — hướng camera vào bình hoặc ca nước'
+        : 'Chưa thấy bình/ca nước, vui lòng đưa lại gần hơn',
       canAutoCapture: false,
     };
   }
 
-  if (maskRatio >= 0.72 || reasons.includes('Chụp quá sát hoặc nền trùng màu bình')) {
+  if (ovalRatio > 0.96) {
     return {
       state: 'too_close',
-      message: 'Bình/ca đang quá gần, hãy đưa ra xa hơn một chút',
+      message: 'Đưa bình/ca ra xa nhẹ để thấy rõ đường viền',
       canAutoCapture: false,
     };
   }
 
-  if (maskRatio > 0 && maskRatio < 0.09) {
+  if (ovalRatio > 0 && ovalRatio < 0.10) {
     return {
       state: 'too_far',
-      message: 'Đưa bình/ca lại gần hơn để lọt vào khung',
+      message: 'Đưa bình/ca lại gần hơn một chút',
       canAutoCapture: false,
     };
   }
 
   if (features.object_verdict === 'plain_plastic_cup') {
+    const isNoLid = reasons.includes('Chưa đậy nắp bình');
+    const isTapered = reasons.includes('Đáy nhỏ hơn miệng (nghi ly nhựa)');
     return {
       state: 'cup_warning',
-      message:
-        'Có thể là ly nhựa hoặc ly mũ, thử chụp góc khác hoặc đổi sang bình/ca hợp lệ',
+      message: isNoLid
+        ? 'Hãy đậy nắp bình vào rồi chụp lại để tránh nhầm với ly nhựa'
+        : isTapered
+        ? 'Đáy nhỏ hơn miệng (nghi ly nhựa) — hãy dùng bình có nắp hoặc ca có quai'
+        : 'Có thể là ly nhựa trơn, vui lòng dùng bình có nắp hoặc ca có quai',
       canAutoCapture: false,
     };
   }
 
-  if (reasons.includes('Nền chụp nhiều chi tiết')) {
-    return {
-      state: 'cluttered',
-      message: 'Đưa bình/ca vào vùng nền trống hơn',
-      canAutoCapture: false,
-    };
-  }
-
-  if (bboxRatio > 1.15) {
+  if (bboxRatio > 1.45) {
     return {
       state: 'angle',
-      message: 'Hãy chụp song song với hướng ca/bình',
+      message: 'Đặt bình/ca thẳng đứng dọc theo khung bo tròn',
       canAutoCapture: false,
     };
   }
 
-  if (
-    reasons.includes('Màu bình gần giống nền hoặc bán trong suốt') ||
-    reasons.includes('Vật thể mờ hoặc trong suốt, khó tách nền') ||
-    (!features.has_handle_hint &&
-      topWidthRatio >= 0.96 &&
-      bboxRatio >= 0.65 &&
-      detailDensity < 0.05)
-  ) {
-    return {
-      state: 'rotate',
-      message: 'Xoay nhẹ để thấy rõ quai hoặc thân bình',
-      canAutoCapture: false,
-    };
-  }
-
+  // Cluttered desk/keyboard backgrounds no longer block auto-capture!
   return {
     state: 'ready',
-    message: 'Đã nhận diện bình/ca hợp lệ — giữ yên để ghi nhận',
+    message: 'Đã khớp khung bình/ca — giữ yên một chút để khóa mặt trước',
     canAutoCapture: true,
   };
 }

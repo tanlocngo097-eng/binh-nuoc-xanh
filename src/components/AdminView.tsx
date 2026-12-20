@@ -90,6 +90,7 @@ function getWarningLabels(item: Submission): string[] {
   } else if (item.features?.object_verdict === 'empty_frame') {
     labels.push('Khung trống');
   }
+  if (item.features?.screen_suspected) labels.push('Nghi chụp màn hình');
   if (item.is_duplicate_flag) labels.push('Nghi trùng');
   if (
     item.features?.needs_manual_review &&
@@ -395,7 +396,7 @@ export function AdminView() {
         agg.cupCount += 1;
       }
       if (s.features?.needs_manual_review) agg.manualCount += 1;
-      if (s.is_over_quota_flag) agg.overQuotaCount += 1;
+      if (s.is_over_quota_flag && s.status !== 'rejected') agg.overQuotaCount += 1;
       agg.points = agg.approved * settings.points_per_cup;
     }
 
@@ -576,7 +577,7 @@ export function AdminView() {
           formatSessionLabel(r.session),
           r.className,
           r.maxStudents,
-          r.total,
+          r.approved + r.pending,
           r.approved,
           r.pending,
           r.rejected,
@@ -609,6 +610,7 @@ export function AdminView() {
     const header = [
       'Loại dữ liệu',
       'Nguồn ảnh',
+      'Xác thực xoay',
       'Thời gian',
       'Ngày',
       'Ca',
@@ -619,6 +621,7 @@ export function AdminView() {
       'Hình dáng',
       'Chi tiết bề mặt',
       'Kết quả lọc',
+      'Điểm tin cậy (%)',
       'Lý do / Ghi chú',
       'Ghi chú kiểm tra',
       'Trạng thái',
@@ -632,6 +635,7 @@ export function AdminView() {
         [
           isTestScope ? 'Thử nghiệm' : 'Chính thức',
           getCaptureSourceLabel(s),
+          f?.liveness_verified ? 'Đã xoay xác thực' : 'Chưa xoay',
           formatTimestampVietnam(s.created_at),
           s.work_date,
           formatSessionLabel(s.session),
@@ -642,6 +646,7 @@ export function AdminView() {
           f?.shape_tags?.join(' · ') ?? '',
           f?.detail_tags?.join(' · ') ?? '',
           getVerdictLabel(s),
+          typeof f?.confidence_score === 'number' ? f.confidence_score : '',
           f?.reject_reason || f?.confidence_note || '',
           warnings.length > 0 ? warnings.join(' · ') : 'Hợp lệ',
           statusLabel(s.status),
@@ -1302,12 +1307,13 @@ export function AdminView() {
                     </tr>
                   ) : (
                     summaryRows.map((row) => {
+                      const activeCount = row.approved + row.pending;
                       const hasWarning =
                         row.dupCount > 0 ||
                         row.cupCount > 0 ||
                         row.manualCount > 0 ||
                         row.overQuotaCount > 0 ||
-                        row.total > row.maxStudents;
+                        activeCount > row.maxStudents;
                       return (
                         <tr
                           key={row.key}
@@ -1324,7 +1330,7 @@ export function AdminView() {
                             {formatSessionLabel(row.session)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
-                            {row.total} / {row.maxStudents}
+                            {activeCount} / {row.maxStudents}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                             {row.approved}
@@ -1348,7 +1354,7 @@ export function AdminView() {
                                     row.dupCount > 0 ? `${row.dupCount} nghi trùng` : null,
                                     row.cupCount > 0 ? `${row.cupCount} ly nhựa/trống` : null,
                                     row.manualCount > 0 ? `${row.manualCount} duyệt tay` : null,
-                                    row.overQuotaCount > 0 || row.total > row.maxStudents
+                                    row.overQuotaCount > 0 || activeCount > row.maxStudents
                                       ? `vượt sĩ số (${row.overQuotaCount})`
                                       : null,
                                   ]
@@ -1469,17 +1475,29 @@ export function AdminView() {
                             </span>
                           </td>
                           <td className="py-2.5 px-4 whitespace-nowrap text-xs">
-                            <span
-                              className={
-                                item.features?.capture_source === 'file_upload'
-                                  ? 'font-medium text-amber-800 dark:text-amber-300'
-                                  : item.features?.capture_source === 'camera_stream'
-                                  ? 'font-medium text-emerald-700 dark:text-emerald-400'
-                                  : 'text-slate-400 dark:text-slate-500'
-                              }
-                            >
-                              {getCaptureSourceLabel(item)}
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                              <span
+                                className={
+                                  item.features?.capture_source === 'file_upload'
+                                    ? 'font-medium text-amber-800 dark:text-amber-300'
+                                    : item.features?.capture_source === 'camera_stream'
+                                    ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }
+                              >
+                                {getCaptureSourceLabel(item)}
+                              </span>
+                              {item.features?.liveness_verified === true && (
+                                <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                  Đã xoay xác thực
+                                </span>
+                              )}
+                              {item.features?.liveness_verified === false && (
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  Chưa xoay
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-4 whitespace-nowrap">
                             <div className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200">
@@ -1540,17 +1558,26 @@ export function AdminView() {
                             )}
                           </td>
                           <td className="py-2.5 px-4 whitespace-nowrap text-xs font-medium">
-                            <span
-                              className={
-                                item.status === 'approved'
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : item.status === 'rejected'
-                                  ? 'text-red-600 dark:text-red-400'
-                                  : 'text-slate-700 dark:text-slate-300'
-                              }
-                            >
-                              {statusLabel(item.status)}
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                              <span
+                                className={
+                                  item.status === 'approved'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : item.status === 'rejected'
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : 'text-slate-700 dark:text-slate-300'
+                                }
+                              >
+                                {item.status === 'approved' && f?.auto_approved
+                                  ? 'Đã duyệt (tự động)'
+                                  : statusLabel(item.status)}
+                              </span>
+                              {typeof f?.confidence_score === 'number' && (
+                                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                  Tin cậy: {f.confidence_score}%
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-4 whitespace-nowrap">
                             <div className="flex items-center justify-end gap-1.5">
