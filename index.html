@@ -4,29 +4,32 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Bình Nước Xanh — Thi đua Môi trường</title>
-    <meta name="description" content="Trang web ghi nhận thi đua mang bình nước cá nhân của trường học. Xử lý ảnh 100% trên trình duyệt, không AI, không lưu ảnh gốc, đồng bộ Supabase Free." />
+    <meta
+      name="description"
+      content="Trang web ghi nhận thi đua mang bình nước cá nhân bằng AI cục bộ trên trình duyệt. Tự động phân ca, liveness 2 bước, không lưu ảnh gốc và đồng bộ Supabase Free."
+    />
     <meta property="og:title" content="Bình Nước Xanh — Thi đua Môi trường" />
-    <meta property="og:description" content="Ghi nhận thi đua mang bình nước cá nhân trong ca sáng và ca chiều, đồng bộ qua Supabase." />
+    <meta
+      property="og:description"
+      content="Ghi nhận thi đua mang bình nước cá nhân bằng AI trên trình duyệt, tự duyệt theo ca và tổng hợp bảng điểm tuần thi đua T2–T7."
+    />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <meta name="color-scheme" content="light" />
     <script>
-      (function () {
-        try {
-          var saved = localStorage.getItem('eco-bottle-theme');
-          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (saved === 'dark' || (!saved && prefersDark)) {
-            document.documentElement.classList.add('dark');
-          } else {
-            document.documentElement.classList.remove('dark');
-          }
-        } catch (e) {}
-      })();
+      try {
+        localStorage.removeItem('eco-bottle-theme');
+        document.documentElement.classList.remove('dark');
+      } catch (e) {}
     </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-emerald-500/20 selection:text-emerald-900 dark:selection:text-emerald-200">
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-sky-500/20 selection:text-sky-900">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

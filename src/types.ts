@@ -1,3 +1,5 @@
+import { APP_CONFIG, type AiLabelKey } from './config';
+
 export type AppMode = 'live' | 'demo';
 
 export type SessionType = 'morning' | 'afternoon';
@@ -5,22 +7,6 @@ export type SessionType = 'morning' | 'afternoon';
 export type SubmissionStatus = 'pending' | 'approved' | 'rejected';
 
 export type CaptureSource = 'camera_stream' | 'file_upload';
-
-export type ObjectVerdict = 'valid_container' | 'empty_frame' | 'plain_plastic_cup';
-
-export type ColorGroupKey =
-  | 'green'
-  | 'teal'
-  | 'blue'
-  | 'purple'
-  | 'pink'
-  | 'red'
-  | 'orange'
-  | 'yellow'
-  | 'brown'
-  | 'white'
-  | 'gray'
-  | 'black';
 
 export interface AppSettings {
   id: number;
@@ -39,72 +25,54 @@ export interface SchoolClass {
   max_students: number;
 }
 
-export interface ColorZoneInfo {
-  key: ColorGroupKey;
-  label: string;
-  hex: string;
-  coverage: number;
+export interface AiClassScores {
+  binh_ca_nhan: number;
+  khong_hop_le: number;
 }
 
-export interface BottleColorZones {
-  top: ColorZoneInfo;
-  middle: ColorZoneInfo;
-  bottom: ColorZoneInfo;
+export interface ZoneColorVector {
+  r: number; // 0..255
+  g: number; // 0..255
+  b: number; // 0..255
+  h: number; // 0..360
+  s: number; // 0..1
+  l: number; // 0..1
+  coverage: number; // 0..1 tỷ lệ vật thể trong vùng
 }
 
-export interface BottleFeatures {
-  // Test vs official flag & capture source stored inside JSONB without altering SQL schema
+export interface ThreeZoneColorSignature {
+  top: ZoneColorVector; // Trên / nắp
+  middle: ZoneColorVector; // Giữa / thân
+  bottom: ZoneColorVector; // Dưới / đáy
+}
+
+/**
+ * Dữ liệu JSONB gọn nhẹ lưu trong cột `submissions.features` (giữ nguyên schema Supabase 3 bảng).
+ * Tuyệt đối KHÔNG lưu ảnh gốc, chỉ lưu điểm dự đoán AI, chữ ký màu 3 vùng và tỷ lệ thân/đáy.
+ */
+export interface SubmissionMetadata {
+  algorithm: 'tm-tfjs-v1';
+  ai_label: AiLabelKey;
+  ai_confidence: number; // 0..1 (trung bình 2 bước)
+  ai_scores: AiClassScores;
+  ai_margin?: number; // binh_ca_nhan - khong_hop_le
+  crop_ratio?: number; // tỷ lệ center crop (mặc định 0.65)
+  ai_front_scores?: AiClassScores;
+  ai_rotate_scores?: AiClassScores;
+  liveness_verified: boolean;
+  secondary_check_passed?: boolean;
+  body_base_ratio?: number;
+  color_sig_3zone?: ThreeZoneColorSignature;
+  dup_similarity?: number;
   is_test?: boolean;
+  out_of_shift_sandbox?: boolean;
   capture_source?: CaptureSource;
-
-  // Object acceptance filter result
-  object_verdict?: ObjectVerdict;
-  reject_reason?: string | null;
-  confidence_note?: string | null;
-  confidence_score?: number;
-  auto_approved?: boolean;
-  liveness_verified?: boolean;
-  screen_suspected?: boolean;
-  mask_area_ratio?: number;
-  oval_area_ratio?: number;
-
-  // Upgraded foreground-masked features
-  bbox_ratio?: number;
-  height_to_width?: number;
-  top_width_ratio?: number;
-  side_protrusion_score?: number;
-  shape_tags?: string[];
-  color_primary?: ColorGroupKey;
-  color_primary_label?: string;
-  color_primary_hex?: string;
-  color_coverage?: number;
-  color_saturation?: number;
-  color_zones?: BottleColorZones;
-  has_handle_hint?: boolean;
-  is_cup_hint?: boolean;
-  needs_manual_review?: boolean;
-  review_reasons?: string[];
-  detail_tags?: string[];
-  dhash_64?: string;
-  dhash_body?: string;
-  mask_coverage?: number;
-
-  // Backwards-compatible summary fields
-  dhash: string;
-  dominant_color: ColorGroupKey;
-  dominant_color_label: string;
-  dominant_color_hex: string;
-  dominant_color_ratio: number;
-  secondary_color: ColorGroupKey | null;
-  secondary_color_label: string | null;
-  secondary_color_hex: string | null;
-  secondary_color_ratio: number;
-  aspect_ratio: number;
-  detail_density: number;
-  sample_width: number;
-  sample_height: number;
+  points?: number;
+  dhash?: string;
+  dhash_front?: string;
+  dhash_rotate?: string;
+  model_source?: 'remote' | 'local';
   extracted_at: string;
-  algorithm: 'canvas-local-v1' | 'canvas-masked-v2';
 }
 
 export interface Submission {
@@ -112,28 +80,20 @@ export interface Submission {
   class_id: string;
   work_date: string;
   session: SessionType;
-  features: BottleFeatures;
+  features: SubmissionMetadata;
   is_duplicate_flag: boolean;
   is_over_quota_flag: boolean;
   status: SubmissionStatus;
   created_at: string;
 }
 
-export interface DuplicateCheckResult {
-  isDuplicate: boolean;
-  minHammingDistance: number | null;
-  minBodyDistance: number | null;
-  colorMatched: boolean;
-  matchedSubmissionId: string | null;
-}
-
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   id: 1,
-  morning_start: '06:50',
-  morning_end: '09:00',
-  afternoon_start: '12:30',
-  afternoon_end: '15:25',
-  points_per_cup: 1,
+  morning_start: APP_CONFIG.DEFAULT_SCHEDULE.morningStart,
+  morning_end: APP_CONFIG.DEFAULT_SCHEDULE.morningEnd,
+  afternoon_start: APP_CONFIG.DEFAULT_SCHEDULE.afternoonStart,
+  afternoon_end: APP_CONFIG.DEFAULT_SCHEDULE.afternoonEnd,
+  points_per_cup: APP_CONFIG.DEFAULT_POINTS_PER_CUP,
   dup_threshold: 10,
   admin_pin: '1234',
 };

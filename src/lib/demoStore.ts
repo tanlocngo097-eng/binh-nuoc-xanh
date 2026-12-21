@@ -1,18 +1,16 @@
-import { getVietnamClock } from './time';
+import { addDaysToDateStr, getVietnamClock, getWeekStartMonday } from './time';
 import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
-  type BottleFeatures,
-  type ColorGroupKey,
   type SchoolClass,
   type SessionType,
   type Submission,
-  type SubmissionStatus,
+  type SubmissionMetadata,
 } from '../types';
 
-const DEMO_SETTINGS_KEY = 'eco-bottle-demo-settings-v1';
-const DEMO_CLASSES_KEY = 'eco-bottle-demo-classes-v1';
-const DEMO_SUBMISSIONS_KEY = 'eco-bottle-demo-submissions-v1';
+const DEMO_SETTINGS_KEY = 'eco-bottle-demo-settings-v2';
+const DEMO_CLASSES_KEY = 'eco-bottle-demo-classes-v2';
+const DEMO_SUBMISSIONS_KEY = 'eco-bottle-demo-submissions-v2';
 
 function safeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -41,176 +39,75 @@ function writeJson<T>(key: string, value: T): void {
 
 function buildSeedClasses(): SchoolClass[] {
   return [
-    { id: 'demo-6a1', name: '6A1', max_students: 40 },
-    { id: 'demo-6a2', name: '6A2', max_students: 40 },
-    { id: 'demo-7a1', name: '7A1', max_students: 42 },
-    { id: 'demo-8a1', name: '8A1', max_students: 44 },
+    { id: 'demo-10a1', name: '10A1', max_students: 42 },
+    { id: 'demo-10a2', name: '10A2', max_students: 40 },
+    { id: 'demo-11a1', name: '11A1', max_students: 44 },
+    { id: 'demo-11a2', name: '11A2', max_students: 42 },
+    { id: 'demo-12a1', name: '12A1', max_students: 40 },
   ];
 }
 
 function buildSeedSubmissions(): Submission[] {
-  const clock = getVietnamClock();
-  const today = clock.workDate;
-  const now = Date.now();
+  const today = getVietnamClock().workDate;
+  const monday = getWeekStartMonday(today);
+  const items: Submission[] = [];
 
-  const makeFeature = (opts: {
-    dhash: string;
-    bodyHash: string;
-    color: ColorGroupKey;
-    label: string;
-    hex: string;
-    coverage: number;
-    bboxRatio: number;
-    shapeTags: string[];
-    detailTags: string[];
-    zones: [
-      { key: ColorGroupKey; label: string; hex: string },
-      { key: ColorGroupKey; label: string; hex: string },
-      { key: ColorGroupKey; label: string; hex: string }
-    ];
-    hasHandle?: boolean;
-    isCup?: boolean;
-    offsetMin: number;
-  }): BottleFeatures => ({
-    is_test: true,
-    capture_source: opts.hasHandle ? 'file_upload' : 'camera_stream',
-    object_verdict: 'valid_container',
-    reject_reason: null,
-    confidence_note: opts.hasHandle
-      ? 'Phát hiện ca/bình có quai cầm hợp lệ.'
-      : 'Phát hiện bình nước cá nhân hợp lệ.',
-    confidence_score: 92,
-    auto_approved: true,
-    liveness_verified: !opts.hasHandle,
-    screen_suspected: false,
-    mask_area_ratio: 0.32,
-    oval_area_ratio: 0.48,
-    bbox_ratio: opts.bboxRatio,
-    height_to_width: Number((1 / opts.bboxRatio).toFixed(2)),
-    top_width_ratio: opts.isCup ? 0.96 : 0.72,
-    side_protrusion_score: opts.hasHandle ? 0.34 : 0.04,
-    shape_tags: opts.shapeTags,
-    color_primary: opts.color,
-    color_primary_label: opts.label,
-    color_primary_hex: opts.hex,
-    color_coverage: opts.coverage,
-    color_saturation: opts.color === 'black' ? 0.08 : 0.54,
-    color_zones: {
-      top: { ...opts.zones[0], coverage: 0.78 },
-      middle: { ...opts.zones[1], coverage: 0.84 },
-      bottom: { ...opts.zones[2], coverage: 0.81 },
-    },
-    has_handle_hint: Boolean(opts.hasHandle),
-    is_cup_hint: false,
-    needs_manual_review: false,
-    review_reasons: [],
-    detail_tags: opts.detailTags,
-    dhash_64: opts.dhash,
-    dhash_body: opts.bodyHash,
-    mask_coverage: 0.32,
-
-    dhash: opts.dhash,
-    dominant_color: opts.color,
-    dominant_color_label: opts.label,
-    dominant_color_hex: opts.hex,
-    dominant_color_ratio: opts.coverage,
-    secondary_color: 'white',
-    secondary_color_label: 'Trắng',
-    secondary_color_hex: '#f1f5f9',
-    secondary_color_ratio: Number(Math.max(0.05, 1 - opts.coverage).toFixed(3)),
-    aspect_ratio: opts.bboxRatio,
-    detail_density: opts.detailTags.includes('Có logo/sticker') ? 0.19 : 0.05,
-    sample_width: 144,
-    sample_height: 192,
-    extracted_at: new Date(now - opts.offsetMin * 60_000).toISOString(),
-    algorithm: 'canvas-masked-v2',
-  });
-
-  return [
-    {
-      id: 'demo-sub-1',
-      class_id: 'demo-6a1',
-      work_date: today,
-      session: 'morning',
-      features: makeFeature({
-        dhash: '60e0a0acaca0a080',
-        bodyHash: '40404e564a404040',
-        color: 'black',
-        label: 'Đen',
-        hex: '#18181b',
-        coverage: 0.87,
-        bboxRatio: 0.38,
-        shapeTags: ['Cao', 'Thon', 'Cổ thon'],
-        detailTags: ['Có logo/sticker'],
-        zones: [
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-        ],
-        offsetMin: 35,
-      }),
-      is_duplicate_flag: false,
-      is_over_quota_flag: false,
-      status: 'approved',
-      created_at: new Date(now - 35 * 60_000).toISOString(),
-    },
-    {
-      id: 'demo-sub-2',
-      class_id: 'demo-6a1',
-      work_date: today,
-      session: 'morning',
-      features: makeFeature({
-        dhash: '60e0a0acaca0a082',
-        bodyHash: '40404e564a404042',
-        color: 'black',
-        label: 'Đen',
-        hex: '#18181b',
-        coverage: 0.85,
-        bboxRatio: 0.39,
-        shapeTags: ['Cao', 'Thon', 'Cổ thon'],
-        detailTags: ['Có logo/sticker'],
-        zones: [
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-          { key: 'black', label: 'Đen', hex: '#18181b' },
-        ],
-        offsetMin: 22,
-      }),
-      is_duplicate_flag: true,
-      is_over_quota_flag: false,
-      status: 'pending',
-      created_at: new Date(now - 22 * 60_000).toISOString(),
-    },
-    {
-      id: 'demo-sub-3',
-      class_id: 'demo-7a1',
-      work_date: today,
-      session: 'morning',
-      features: makeFeature({
-        dhash: '1f3e7c78f0e0c080',
-        bodyHash: '3173626470303010',
-        color: 'blue',
-        label: 'Xanh dương',
-        hex: '#3b82f6',
-        coverage: 0.79,
-        bboxRatio: 0.76,
-        shapeTags: ['Tròn/Bầu', 'Có quai cầm'],
-        detailTags: ['Ít họa tiết'],
-        zones: [
-          { key: 'white', label: 'Trắng', hex: '#f1f5f9' },
-          { key: 'blue', label: 'Xanh dương', hex: '#3b82f6' },
-          { key: 'blue', label: 'Xanh dương', hex: '#3b82f6' },
-        ],
-        hasHandle: true,
-        isCup: true,
-        offsetMin: 15,
-      }),
-      is_duplicate_flag: false,
-      is_over_quota_flag: false,
-      status: 'pending',
-      created_at: new Date(now - 15 * 60_000).toISOString(),
-    },
+  const seeds: Array<{
+    classId: string;
+    session: SessionType;
+    dayOffset: number;
+    count: number;
+    conf: number;
+  }> = [
+    { classId: 'demo-11a1', session: 'morning', dayOffset: 0, count: 4, conf: 0.94 },
+    { classId: 'demo-11a1', session: 'morning', dayOffset: 1, count: 3, conf: 0.91 },
+    { classId: 'demo-11a1', session: 'morning', dayOffset: 2, count: 5, conf: 0.89 },
+    { classId: 'demo-11a2', session: 'morning', dayOffset: 0, count: 2, conf: 0.86 },
+    { classId: 'demo-11a2', session: 'morning', dayOffset: 2, count: 4, conf: 0.92 },
+    { classId: 'demo-10a1', session: 'afternoon', dayOffset: 0, count: 3, conf: 0.88 },
+    { classId: 'demo-10a1', session: 'afternoon', dayOffset: 1, count: 4, conf: 0.95 },
+    { classId: 'demo-10a2', session: 'afternoon', dayOffset: 1, count: 2, conf: 0.83 },
+    { classId: 'demo-12a1', session: 'morning', dayOffset: 0, count: 5, conf: 0.96 },
+    { classId: 'demo-12a1', session: 'morning', dayOffset: 2, count: 3, conf: 0.9 },
   ];
+
+  let idx = 1;
+  for (const s of seeds) {
+    const workDate = addDaysToDateStr(monday, s.dayOffset);
+    for (let i = 0; i < s.count; i++) {
+      const confidence = Math.max(0.74, Math.min(0.99, Number((s.conf - (i % 3) * 0.02).toFixed(3))));
+      const features: SubmissionMetadata = {
+        algorithm: 'tm-tfjs-v1',
+        ai_label: 'binh_ca_nhan',
+        ai_confidence: confidence,
+        ai_scores: {
+          binh_ca_nhan: confidence,
+          khong_hop_le: Number((1 - confidence).toFixed(3)),
+        },
+        liveness_verified: true,
+        is_test: true,
+        capture_source: 'camera_stream',
+        points: 1,
+        model_source: 'remote',
+        extracted_at: `${workDate}T${s.session === 'morning' ? '07:15' : '13:30'}:${String(
+          (i * 7 + idx) % 59
+        ).padStart(2, '0')}.000+07:00`,
+      };
+      items.push({
+        id: `demo-sub-${idx++}`,
+        class_id: s.classId,
+        work_date: workDate,
+        session: s.session,
+        features,
+        is_duplicate_flag: false,
+        is_over_quota_flag: false,
+        status: 'approved',
+        created_at: new Date(`${workDate}T${s.session === 'morning' ? '07:15' : '13:30'}:00+07:00`).toISOString(),
+      });
+    }
+  }
+
+  return items.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
 }
 
 function ensureInitialized(): void {
@@ -263,7 +160,7 @@ export function addDemoClass(
   }
   const created: SchoolClass = {
     id: safeId('demo-cls'),
-    name: name.trim(),
+    name: name.trim().toUpperCase(),
     max_students: maxStudents,
   };
   writeJson(DEMO_CLASSES_KEY, [...list, created]);
@@ -280,7 +177,7 @@ export function updateDemoClass(
     return { error: `Lớp "${name}" đã tồn tại.` };
   }
   const updated = list.map((c) =>
-    c.id === id ? { ...c, name: name.trim(), max_students: maxStudents } : c
+    c.id === id ? { ...c, name: name.trim().toUpperCase(), max_students: maxStudents } : c
   );
   writeJson(DEMO_CLASSES_KEY, updated);
   return { error: null };
@@ -295,6 +192,8 @@ export function deleteDemoClass(id: string): void {
 
 export function getDemoSubmissions(filters?: {
   classId?: string;
+  startDate?: string;
+  endDate?: string;
   workDate?: string;
   session?: 'all' | SessionType;
 }): Submission[] {
@@ -304,6 +203,8 @@ export function getDemoSubmissions(filters?: {
     .filter((s) => {
       if (filters?.classId && s.class_id !== filters.classId) return false;
       if (filters?.workDate && s.work_date !== filters.workDate) return false;
+      if (filters?.startDate && s.work_date < filters.startDate) return false;
+      if (filters?.endDate && s.work_date > filters.endDate) return false;
       if (filters?.session && filters.session !== 'all' && s.session !== filters.session)
         return false;
       return true;
@@ -315,38 +216,23 @@ export function insertDemoSubmission(payload: {
   class_id: string;
   work_date: string;
   session: SessionType;
-  features: BottleFeatures;
-  is_duplicate_flag: boolean;
-  is_over_quota_flag: boolean;
-  status?: SubmissionStatus;
+  features: SubmissionMetadata;
+  is_duplicate_flag?: boolean;
 }): Submission {
   const all = getDemoSubmissions();
   const created: Submission = {
     id: safeId('demo-sub'),
-    ...payload,
+    class_id: payload.class_id,
+    work_date: payload.work_date,
+    session: payload.session,
     features: { ...payload.features, is_test: true },
-    status: payload.status ?? 'pending',
+    is_duplicate_flag: Boolean(payload.is_duplicate_flag),
+    is_over_quota_flag: false,
+    status: 'approved',
     created_at: new Date().toISOString(),
   };
   writeJson(DEMO_SUBMISSIONS_KEY, [created, ...all]);
   return created;
-}
-
-export function updateDemoSubmissionStatus(id: string, status: SubmissionStatus): void {
-  const all = getDemoSubmissions();
-  writeJson(
-    DEMO_SUBMISSIONS_KEY,
-    all.map((s) => (s.id === id ? { ...s, status } : s))
-  );
-}
-
-export function bulkApproveDemoSubmissions(ids: string[]): void {
-  const idSet = new Set(ids);
-  const all = getDemoSubmissions();
-  writeJson(
-    DEMO_SUBMISSIONS_KEY,
-    all.map((s) => (idSet.has(s.id) ? { ...s, status: 'approved' } : s))
-  );
 }
 
 export function deleteDemoSubmission(id: string): void {

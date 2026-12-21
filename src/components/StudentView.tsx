@@ -8,28 +8,25 @@ import {
   type DragEvent,
 } from 'react';
 import {
-  AlertTriangle,
+  AlertCircle,
   Camera,
   CheckCircle2,
   Clock,
-  Lock,
+  Loader2,
   RefreshCw,
   RotateCw,
-  ShieldCheck,
   Upload,
-  X,
+  XCircle,
 } from 'lucide-react';
+import { APP_CONFIG } from '../config';
 import {
-  evaluateDuplicateAgainstSession,
-  evaluateLiveScanFrame,
-  extractBottleFeaturesFromFile,
-  extractBottleFeaturesFromVideo,
-  extractLiveFrameWithContour,
-  formatColorSummary,
-  hammingDistanceHex,
-  type CylinderGuide,
-  type LiveScanHint,
-} from '../lib/bottleFeatures';
+  disposeCanvas,
+  fileToModelCanvas,
+  loadAiModel,
+  predictTwoFrames,
+  type AiPredictionResult,
+  type ModelLoadStatus,
+} from '../lib/aiModel';
 import {
   getDemoClasses,
   getDemoSettings,
@@ -37,265 +34,326 @@ import {
   insertDemoSubmission,
 } from '../lib/demoStore';
 import {
+  extractBottleSecondaryFeatures,
+  findDuplicateByThreeZoneSignature,
+  type SecondaryFeatureResult,
+} from '../lib/bottleSignature';
+import {
+  captureGuideFrameCanvas,
+  hammingDistanceHex,
+  runFramePreCheck,
+  type FrameIssueCode,
+} from '../lib/frameCheck';
+import {
   fetchAppSettings,
   isSupabaseConfigured,
   supabase,
 } from '../lib/supabase';
 import {
-  evaluateSessionWindow,
+  evaluateClassShift,
   formatSessionLabel,
+  getAllowedSessionForClass,
   getVietnamClock,
+  GRADE_SHIFTS_STORAGE_KEY,
+  loadGradeShiftMap,
+  type GradeShiftMap,
 } from '../lib/time';
 import {
   DEFAULT_APP_SETTINGS,
   type AppMode,
   type AppSettings,
-  type BottleFeatures,
   type CaptureSource,
   type SchoolClass,
   type SessionType,
-  type Submission,
-  type SubmissionStatus,
+  type SubmissionMetadata,
 } from '../types';
 
 const LAST_CLASS_KEY_LIVE = 'eco-bottle-last-class-id';
 const LAST_CLASS_KEY_TEST = 'eco-bottle-last-class-id-demo';
-const REQUIRED_FRONT_FRAMES = 4; // ~1.3s steady upright hold for Step 1
-const PAUSE_AFTER_STEP1_MS = 1200; // calm ~1.2s rest before starting Step 2
-const REQUIRED_ROTATE_FRAMES = 3; // ~1.0s steady confirmation for Step 2
-const SCAN_INTERVAL_MS = 320;
-const MANUAL_FALLBACK_DELAY_MS = 2000;
-const COOLDOWN_SECONDS_LIVE = 8;
-const COOLDOWN_SECONDS_TEST = 2;
-const ROTATION_MIN_DIFF = 7; // require genuine turn, ignore subtle hand jitter
-const MANUAL_ROTATION_MIN_DIFF = 4; // relaxed bit change for manual Step 2 confirmation
-const ROTATION_MAX_DIFF = 48; // allow wider angle shifts when rotating mugs/bottles
-const STATIC_REMIND_TICKS = 8; // ~2.5s without turning -> prompt user to rotate
 
-type LivenessPhase = 'front' | 'pause' | 'rotate' | 'verified';
+// 2 clear discrete phases:
+// - Phase 1 (align_front / align_rotate): lightweight framing guide only (NO AI, NO auto-shoot loop)
+// - Phase 2 (analyzing): user clicked Capture -> run Teachable Machine AI on both snapshots once
+type CapturePhase = 'align_front' | 'align_rotate' | 'analyzing' | 'done';
 
-interface SubmitOutcome {
-  submissionId: string;
-  isTest: boolean;
-  status: SubmissionStatus;
+interface ApprovedOutcome {
   className: string;
   workDate: string;
   session: SessionType;
   points: number;
-  features: BottleFeatures;
-  isDuplicateFlag: boolean;
-  isOverQuotaFlag: boolean;
-  sessionTotalAfter: number;
-  maxStudents: number;
+  confidence: number;
+  margin: number;
+  scores: { binh_ca_nhan: number; khong_hop_le: number };
+  bodyBaseRatio?: number;
+  zoneColors?: {
+    top: string;
+    middle: string;
+    bottom: string;
+  };
+  duplicateFlagged?: boolean;
+  dupSimilarity?: number;
+  outOfShiftSandbox: boolean;
+  isSundaySandbox: boolean;
+  isTest: boolean;
 }
 
-interface RejectedAttempt {
-  verdict: 'empty_frame' | 'plain_plastic_cup';
+interface RejectedOutcome {
   title: string;
   reason: string;
-  hintMessage: string;
+  confidence?: number;
+  margin?: number;
+  scores?: { binh_ca_nhan: number; khong_hop_le: number };
 }
 
 interface StudentViewProps {
   mode: AppMode;
 }
 
-/**
- * Draw a crisp, rounded upright cylinder (circular rim & base ellipses + straight vertical walls
- * + optional side handle arc for mugs) fitted to the real detected bottle/mug pixels.
- * Clears the canvas completely when no valid upright bottle/mug is present.
- */
-function drawLiveCylinder(
-  canvas: HTMLCanvasElement | null,
-  cylinder: CylinderGuide | null,
-  phase: LivenessPhase
-) {
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const targetW = Math.round(rect.width * dpr);
-  const targetH = Math.round(rect.height * dpr);
-  if (canvas.width !== targetW || canvas.height !== targetH) {
-    canvas.width = targetW;
-    canvas.height = targetH;
-  }
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, rect.width, rect.height);
-
-  if (!cylinder) return;
-
-  const stroke =
-    phase === 'verified'
-      ? '#34d399'
-      : phase === 'rotate'
-      ? '#38bdf8'
-      : '#facc15';
-  const fill =
-    phase === 'verified'
-      ? 'rgba(52, 211, 153, 0.16)'
-      : phase === 'rotate'
-      ? 'rgba(56, 189, 248, 0.15)'
-      : 'rgba(250, 204, 21, 0.13)';
-
-  const x = cylinder.x * rect.width;
-  const y = cylinder.y * rect.height;
-  const w = cylinder.w * rect.width;
-  const h = cylinder.h * rect.height;
-  const rx = w / 2;
-  const cx = x + rx;
-  const ry = Math.max(8, Math.min(rx * 0.34, h * 0.085));
-  const topY = y + ry;
-  const botY = y + h - ry;
-
-  ctx.save();
-  ctx.lineWidth = 3;
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = stroke;
-  ctx.shadowColor = stroke;
-  ctx.shadowBlur = 10;
-
-  // Draw optional rounded mug handle arc(s) for 1-handle or 2-handle cups
-  if (cylinder.handleSide) {
-    const hTop = cylinder.handleTop * rect.height;
-    const hH = cylinder.handleHeight * rect.height;
-    const hMidY = hTop + hH / 2;
-    const hRx = Math.max(12, Math.min(28, w * 0.24));
-    const hRy = Math.max(16, hH / 2);
-    const sides: Array<'left' | 'right'> =
-      cylinder.handleSide === 'both' ? ['left', 'right'] : [cylinder.handleSide];
-
-    for (const side of sides) {
-      const startX = side === 'right' ? x + w - 2 : x + 2;
-      const dir = side === 'right' ? 1 : -1;
-
-      ctx.beginPath();
-      ctx.ellipse(
-        startX,
-        hMidY,
-        hRx,
-        hRy,
-        0,
-        dir === 1 ? -Math.PI / 2 : Math.PI / 2,
-        dir === 1 ? Math.PI / 2 : -Math.PI / 2,
-        false
-      );
-      ctx.stroke();
-
-      // Inner handle cut-out loop line for unmistakable mug handle feel
-      ctx.save();
-      ctx.lineWidth = 1.6;
-      ctx.globalAlpha = 0.7;
-      ctx.beginPath();
-      ctx.ellipse(
-        startX,
-        hMidY,
-        Math.max(5, hRx - 8),
-        Math.max(8, hRy - 8),
-        0,
-        dir === 1 ? -Math.PI / 2 : Math.PI / 2,
-        dir === 1 ? Math.PI / 2 : -Math.PI / 2,
-        false
-      );
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  // Main upright cylinder silhouette (curved circular rim + straight vertical walls + circular base)
-  ctx.beginPath();
-  ctx.ellipse(cx, topY, rx, ry, 0, Math.PI, 0, false);
-  ctx.lineTo(x + w, botY);
-  ctx.ellipse(cx, botY, rx, ry, 0, 0, Math.PI, false);
-  ctx.closePath();
-  ctx.fillStyle = fill;
-  ctx.fill();
-  ctx.stroke();
-
-  // Inner front lip arc of the circular top rim (3D cylinder cue)
-  ctx.save();
-  ctx.lineWidth = 2;
-  ctx.globalAlpha = 0.75;
-  ctx.beginPath();
-  ctx.ellipse(cx, topY, rx, ry, 0, 0, Math.PI, false);
-  ctx.stroke();
-  ctx.restore();
-
-  // Subtle tapered cap/lid ring cue for water bottles
-  if (cylinder.topCapRatio < 0.85) {
-    const capRx = Math.max(10, rx * Math.max(0.45, Math.min(0.75, cylinder.topCapRatio)));
-    const capRy = Math.max(5, ry * 0.6);
-    ctx.save();
-    ctx.lineWidth = 2;
-    ctx.globalAlpha = 0.7;
-    ctx.beginPath();
-    ctx.ellipse(cx, topY - capRy * 0.35, capRx, capRy, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  ctx.restore();
-}
-
 export function StudentView({ mode }: StudentViewProps) {
   const isTest = mode === 'demo';
-  const useRemote = isSupabaseConfigured && Boolean(supabase);
-  const canOperate = useRemote || isTest;
-  const lastClassKey = isTest ? LAST_CLASS_KEY_TEST : LAST_CLASS_KEY_LIVE;
+  const useRemote = !isTest && isSupabaseConfigured && Boolean(supabase);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const stableCountRef = useRef<number>(0);
-  const autoLockRef = useRef<boolean>(false);
-  const phaseRef = useRef<LivenessPhase>('front');
-  const dhashFrontRef = useRef<string | null>(null);
-  const bodyHashFrontRef = useRef<string | null>(null);
-  const frontFeaturesRef = useRef<BottleFeatures | null>(null);
-  const manualStepRef = useRef<boolean>(false);
-  const pauseUntilRef = useRef<number>(0);
-  const rotateConfirmRef = useRef<number>(0);
-  const staticTicksRef = useRef<number>(0);
-  const lostObjectTicksRef = useRef<number>(0);
-
-  const [clock, setClock] = useState(() => getVietnamClock());
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() => loadGradeShiftMap());
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
-  const [loadingInit, setLoadingInit] = useState<boolean>(useRemote);
+  const [loadingInit, setLoadingInit] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
+  const [clock, setClock] = useState(() => getVietnamClock());
 
-  const [sessionCount, setSessionCount] = useState<number | null>(null);
-  const [loadingCount, setLoadingCount] = useState(false);
+  // AI Model loading state (only runs prediction in Phase 2 after user taps Capture)
+  const [modelStatus, setModelStatus] = useState<ModelLoadStatus>('idle');
+  const [modelError, setModelError] = useState<string | null>(null);
 
-  // Live camera & 2-phase Liveness auto-scan state
+  // Camera state
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
-  const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [liveHint, setLiveHint] = useState<LiveScanHint | null>(null);
-  const [livenessPhase, setLivenessPhase] = useState<LivenessPhase>('front');
-  const [scanProgress, setScanProgress] = useState<number>(0);
-  const [rotationPrompt, setRotationPrompt] = useState<string | null>(null);
-  const [manualSameAngleWarn, setManualSameAngleWarn] = useState<boolean>(false);
-  const [uploadDiagnostic, setUploadDiagnostic] = useState<LiveScanHint | null>(null);
-  const [showManualFallback, setShowManualFallback] = useState<boolean>(isTest);
-  const [cooldownLeft, setCooldownLeft] = useState<number>(0);
 
-  // Drag state (Test mode only)
+  // Phase 1 lightweight object-in-frame indicator state (no auto-capture!)
+  const [phase, setPhase] = useState<CapturePhase>('align_front');
+  const [frameCode, setFrameCode] = useState<FrameIssueCode>('empty');
+  const [frameMessage, setFrameMessage] = useState('Đưa bình vào trong khung hình');
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+
+  // Captured discrete snapshots
+  const frontCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frontDHashRef = useRef<string | null>(null);
+  const [frontCapturedPreview, setFrontCapturedPreview] = useState<string | null>(null);
+  const prevSigRef = useRef<Float32Array | null>(null);
+  const frozenTicksRef = useRef(0);
+
+  // Sandbox optional 2-photo upload (completely absent/blocked in Production)
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingUploadFront, setPendingUploadFront] = useState<File | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
+  // Outcomes & state
   const [processing, setProcessing] = useState(false);
-  const [processingStage, setProcessingStage] = useState('');
+  const [approvedOutcome, setApprovedOutcome] = useState<ApprovedOutcome | null>(null);
+  const [rejectedOutcome, setRejectedOutcome] = useState<RejectedOutcome | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [rejectedAttempt, setRejectedAttempt] = useState<RejectedAttempt | null>(null);
-  const [outcome, setOutcome] = useState<SubmitOutcome | null>(null);
+  const [cooldownSec, setCooldownSec] = useState(0);
+  const [classTodayCount, setClassTodayCount] = useState<number>(0);
+
+  // Live Vietnam clock
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setClock(getVietnamClock());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Keep grade shift preferences synced when Admin updates them
+  useEffect(() => {
+    const sync = () => setGradeShifts(loadGradeShiftMap());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === GRADE_SHIFTS_STORAGE_KEY) sync();
+    };
+    window.addEventListener('eco-grade-shifts-updated', sync);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('eco-grade-shifts-updated', sync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  // Cooldown timer
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const id = window.setTimeout(() => setCooldownSec((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(id);
+  }, [cooldownSec]);
+
+  // Preload Teachable Machine model in background so Phase 2 is fast
+  const startLoadModel = useCallback(() => {
+    setModelError(null);
+    loadAiModel((status, err) => {
+      setModelStatus(status);
+      if (err) setModelError(err);
+    }).catch(() => {
+      // Error state handled via callback
+    });
+  }, []);
+
+  useEffect(() => {
+    startLoadModel();
+  }, [startLoadModel]);
+
+  // Load settings & classes
+  useEffect(() => {
+    let active = true;
+    const loadInit = async () => {
+      setLoadingInit(true);
+      setInitError(null);
+      try {
+        const storageKey = isTest ? LAST_CLASS_KEY_TEST : LAST_CLASS_KEY_LIVE;
+        const savedId = (() => {
+          try {
+            return localStorage.getItem(storageKey) ?? '';
+          } catch {
+            return '';
+          }
+        })();
+
+        if (!useRemote) {
+          const demoSettings = getDemoSettings();
+          const demoClasses = getDemoClasses();
+          if (!active) return;
+          setSettings(demoSettings);
+          setClasses(demoClasses);
+          if (savedId && demoClasses.some((c) => c.id === savedId)) {
+            setSelectedClassId(savedId);
+          } else if (demoClasses.length > 0) {
+            setSelectedClassId(demoClasses[0].id);
+          }
+          return;
+        }
+
+        if (!supabase) {
+          throw new Error('Chưa cấu hình kết nối Supabase cho Bản chính thức.');
+        }
+
+        const [settingsRes, classesRes] = await Promise.all([
+          fetchAppSettings({ includePin: false }),
+          supabase
+            .from('classes')
+            .select('id,name,max_students')
+            .order('name', { ascending: true }),
+        ]);
+
+        if (!active) return;
+        if (settingsRes.data) {
+          setSettings({ ...DEFAULT_APP_SETTINGS, ...settingsRes.data });
+        }
+        if (classesRes.error) {
+          throw new Error('Không thể tải danh sách lớp từ hệ thống.');
+        }
+        const rows = (classesRes.data ?? []) as SchoolClass[];
+        setClasses(rows);
+        if (savedId && rows.some((c) => c.id === savedId)) {
+          setSelectedClassId(savedId);
+        } else if (rows.length > 0) {
+          setSelectedClassId(rows[0].id);
+        }
+      } catch (err) {
+        if (!active) return;
+        setInitError(
+          err instanceof Error ? err.message : 'Không thể tải dữ liệu lớp học.'
+        );
+      } finally {
+        if (active) setLoadingInit(false);
+      }
+    };
+    void loadInit();
+    return () => {
+      active = false;
+    };
+  }, [isTest, useRemote]);
+
+  useEffect(() => {
+    if (!selectedClassId) return;
+    try {
+      localStorage.setItem(isTest ? LAST_CLASS_KEY_TEST : LAST_CLASS_KEY_LIVE, selectedClassId);
+    } catch {
+      // Ignore
+    }
+  }, [isTest, selectedClassId]);
+
+  const selectedClass = useMemo(
+    () => classes.find((c) => c.id === selectedClassId) ?? null,
+    [classes, selectedClassId]
+  );
+
+  const shiftEval = useMemo(
+    () => evaluateClassShift(selectedClass?.name ?? '', clock, settings, gradeShifts),
+    [selectedClass, clock, settings, gradeShifts]
+  );
+
+  const refreshClassTodayCount = useCallback(async () => {
+    if (!selectedClassId) {
+      setClassTodayCount(0);
+      return;
+    }
+    if (!useRemote) {
+      const list = getDemoSubmissions({
+        classId: selectedClassId,
+        workDate: clock.workDate,
+      }).filter((s) => s.status === 'approved');
+      setClassTodayCount(list.length);
+      return;
+    }
+    if (!supabase) return;
+    const { count } = await supabase
+      .from('submissions')
+      .select('id', { count: 'exact' })
+      .eq('class_id', selectedClassId)
+      .eq('work_date', clock.workDate)
+      .eq('status', 'approved')
+      .limit(1);
+    setClassTodayCount(count ?? 0);
+  }, [selectedClassId, useRemote, clock.workDate]);
+
+  useEffect(() => {
+    void refreshClassTodayCount();
+  }, [refreshClassTodayCount]);
+
+  // Block image paste in Production
+  useEffect(() => {
+    if (isTest) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          e.preventDefault();
+          setSubmitError(
+            'Bản chính thức chỉ chấp nhận chụp trực tiếp từ camera, không cho dán ảnh.'
+          );
+          return;
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [isTest]);
+
+  const clearSnapshots = useCallback(() => {
+    disposeCanvas(frontCanvasRef.current);
+    frontCanvasRef.current = null;
+    frontDHashRef.current = null;
+    setFrontCapturedPreview(null);
+    prevSigRef.current = null;
+    frozenTicksRef.current = 0;
+    setPendingUploadFront(null);
+    setCaptureNotice(null);
+    setFrameCode('empty');
+    setFrameMessage('Đưa bình vào trong khung hình');
+    setPhase('align_front');
+  }, []);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -307,1527 +365,987 @@ export function StudentView({ mode }: StudentViewProps) {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    if (overlayCanvasRef.current) {
-      const ctx = overlayCanvasRef.current.getContext('2d');
-      ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
-    }
-    stableCountRef.current = 0;
-    autoLockRef.current = false;
-    phaseRef.current = 'front';
-    dhashFrontRef.current = null;
-    bodyHashFrontRef.current = null;
-    frontFeaturesRef.current = null;
-    manualStepRef.current = false;
-    rotateConfirmRef.current = 0;
-    staticTicksRef.current = 0;
-    lostObjectTicksRef.current = 0;
-    setLivenessPhase('front');
-    setScanProgress(0);
-    setRotationPrompt(null);
-    setManualSameAngleWarn(false);
-    setLiveHint(null);
-    setCameraOpen(false);
     setCameraReady(false);
-    setCameraStarting(false);
-    setShowManualFallback(isTest);
-  }, [isTest]);
-
-  // Countdown cooldown after a successful submission to prevent double-submits
-  useEffect(() => {
-    if (cooldownLeft <= 0) return;
-    const timer = window.setTimeout(() => {
-      setCooldownLeft((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [cooldownLeft]);
-
-  // In Official mode, keep manual shutter tucked away for 5 seconds so auto-scan leads
-  useEffect(() => {
-    if (!cameraOpen || !cameraReady) return;
-    if (isTest) {
-      setShowManualFallback(true);
-      return;
-    }
-    setShowManualFallback(false);
-    const timer = window.setTimeout(() => {
-      setShowManualFallback(true);
-    }, MANUAL_FALLBACK_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [cameraOpen, cameraReady, isTest]);
+    setCameraOpen(false);
+  }, []);
 
   useEffect(() => {
     return () => {
       stopCamera();
+      clearSnapshots();
     };
-  }, [stopCamera]);
+  }, [stopCamera, clearSnapshots]);
 
-  useEffect(() => {
-    if (!cameraOpen || !streamRef.current || !videoRef.current) return;
-    const videoEl = videoRef.current;
-    videoEl.srcObject = streamRef.current;
-    videoEl.play().catch(() => {
-      // Autoplay handled by user gesture
-    });
-  }, [cameraOpen]);
-
-  // Live Vietnam clock tick
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setClock(getVietnamClock());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const windowState = useMemo(
-    () => evaluateSessionWindow(clock, settings),
-    [clock, settings]
-  );
-
-  // Official mode strictly obeys morning/afternoon windows; Test mode is open anytime
-  const effectiveSession: SessionType | null = isTest
-    ? windowState.activeSession ?? (clock.minutesOfDay < 12 * 60 ? 'morning' : 'afternoon')
-    : windowState.activeSession;
-
-  const selectedClass = useMemo(
-    () => classes.find((c) => c.id === selectedClassId) ?? null,
-    [classes, selectedClassId]
-  );
-
-  const applySavedClass = useCallback(
-    (loaded: SchoolClass[]) => {
-      if (loaded.length === 0) return;
-      const savedId = (() => {
-        try {
-          return localStorage.getItem(lastClassKey) ?? '';
-        } catch {
-          return '';
-        }
-      })();
-      const match = loaded.find((c) => c.id === savedId);
-      setSelectedClassId((prev) => {
-        if (prev && loaded.some((c) => c.id === prev)) return prev;
-        return match ? match.id : loaded[0].id;
-      });
-    },
-    [lastClassKey]
-  );
-
-  const loadInitialData = useCallback(async () => {
-    if (!useRemote) {
-      setLoadingInit(false);
-      setInitError(null);
-      if (isTest) {
-        setSettings(getDemoSettings());
-        const demoClasses = getDemoClasses();
-        setClasses(demoClasses);
-        applySavedClass(demoClasses);
-      } else {
-        setClasses([]);
-      }
-      return;
-    }
-
-    if (!supabase) {
-      setLoadingInit(false);
-      return;
-    }
-
-    setLoadingInit(true);
-    setInitError(null);
-
-    try {
-      const [settingsRes, classesRes] = await Promise.all([
-        fetchAppSettings({ includePin: false }),
-        supabase
-          .from('classes')
-          .select('id,name,max_students')
-          .order('name', { ascending: true }),
-      ]);
-
-      if (settingsRes.error) {
-        throw new Error('Chưa tải được khung giờ thi đua. Vui lòng thử lại sau ít phút.');
-      }
-      if (classesRes.error) {
-        throw new Error('Chưa tải được danh sách lớp. Vui lòng thử lại sau ít phút.');
-      }
-
-      if (settingsRes.data) {
-        setSettings((prev) => ({ ...prev, ...settingsRes.data }));
-      }
-
-      const loadedClasses = (classesRes.data ?? []) as SchoolClass[];
-      setClasses(loadedClasses);
-      applySavedClass(loadedClasses);
-    } catch (err) {
-      setInitError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể kết nối máy chủ. Vui lòng kiểm tra mạng và thử lại.'
-      );
-    } finally {
-      setLoadingInit(false);
-    }
-  }, [useRemote, isTest, applySavedClass]);
-
-  useEffect(() => {
-    loadInitialData();
-  }, [loadInitialData]);
-
-  useEffect(() => {
-    if (!useRemote) return;
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        loadInitialData();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [useRemote, loadInitialData]);
-
-  useEffect(() => {
-    if (!selectedClassId) return;
-    try {
-      localStorage.setItem(lastClassKey, selectedClassId);
-    } catch {
-      // Ignore storage failures
-    }
-  }, [selectedClassId, lastClassKey]);
-
-  const refreshSessionCount = useCallback(
-    async (classId: string, workDate: string, session: SessionType | null) => {
-      if (!classId || !session) {
-        setSessionCount(null);
-        return;
-      }
-
-      if (!useRemote) {
-        if (isTest) {
-          // Only count approved & pending toward quota (exclude rejected)
-          const count = getDemoSubmissions({ classId, workDate, session }).filter(
-            (row) => row.status !== 'rejected'
-          ).length;
-          setSessionCount(count);
-        } else {
-          setSessionCount(null);
-        }
-        return;
-      }
-
-      if (!supabase) {
-        setSessionCount(null);
-        return;
-      }
-
-      setLoadingCount(true);
-      try {
-        const { data, error } = await supabase
-          .from('submissions')
-          .select('id,features,status')
-          .eq('class_id', classId)
-          .eq('work_date', workDate)
-          .eq('session', session);
-
-        if (!error && data) {
-          const filteredCount = (
-            data as Pick<Submission, 'id' | 'features' | 'status'>[]
-          ).filter(
-            (row) =>
-              Boolean(row.features?.is_test) === isTest && row.status !== 'rejected'
-          ).length;
-          setSessionCount(filteredCount);
-        }
-      } finally {
-        setLoadingCount(false);
-      }
-    },
-    [useRemote, isTest]
-  );
-
-  useEffect(() => {
-    refreshSessionCount(selectedClassId, clock.workDate, effectiveSession);
-  }, [selectedClassId, clock.workDate, effectiveSession, refreshSessionCount]);
-
-  const canCapture =
-    canOperate &&
-    !loadingInit &&
-    !processing &&
-    Boolean(selectedClass) &&
-    effectiveSession !== null;
-
-  const processExtractedFeatures = useCallback(
-    async (
-      extracted: BottleFeatures,
-      captureSource: CaptureSource,
-      livenessVerified: boolean
-    ): Promise<boolean> => {
-      if (!selectedClass || !canOperate) return false;
-
-      let activeSettings = !useRemote && isTest ? getDemoSettings() : settings;
-      if (useRemote && supabase) {
-        const latestRes = await fetchAppSettings({ includePin: false });
-        if (!latestRes.error && latestRes.data) {
-          activeSettings = { ...settings, ...latestRes.data };
-          setSettings(activeSettings);
-        }
-      } else if (isTest) {
-        setSettings(activeSettings);
-      }
-
-      const nowClock = getVietnamClock();
-      const nowWindow = evaluateSessionWindow(nowClock, activeSettings);
-      const activeSession: SessionType | null = isTest
-        ? nowWindow.activeSession ?? (nowClock.minutesOfDay < 12 * 60 ? 'morning' : 'afternoon')
-        : nowWindow.activeSession;
-
-      if (!activeSession) {
-        setSubmitError('Đã ngoài khung giờ mở chụp nên lượt gửi này đã bị khóa.');
-        return false;
-      }
-
-      const diag = evaluateLiveScanFrame(extracted);
-
-      // Hard block: empty frame is NEVER accepted in either mode
-      if (extracted.object_verdict === 'empty_frame') {
-        setRejectedAttempt({
-          verdict: 'empty_frame',
-          title: 'Khung hình trống',
-          reason:
-            extracted.reject_reason ||
-            'Chưa thấy vật thể rõ ràng — hãy đưa bình hoặc ca nước vào giữa khung',
-          hintMessage: diag.message,
-        });
-        return false;
-      }
-
-      // Plain plastic cup: BLOCK in Official mode, WARN & allow in Test mode
-      if (extracted.object_verdict === 'plain_plastic_cup' && !isTest) {
-        setRejectedAttempt({
-          verdict: 'plain_plastic_cup',
-          title: 'Không chấp nhận ly nhựa trơn',
-          reason:
-            extracted.reject_reason ||
-            'Không chấp nhận ly nhựa trơn/không quai, vui lòng dùng bình nước hoặc ca có quai.',
-          hintMessage: diag.message,
-        });
-        return false;
-      }
-
-      const existingReasons = extracted.review_reasons ?? [];
-      const testCupLabel = 'Từ chối ở bản chính: Nghi ly nhựa trơn';
-      const mergedReasons =
-        extracted.object_verdict === 'plain_plastic_cup' && isTest
-          ? existingReasons.includes(testCupLabel)
-            ? existingReasons
-            : [testCupLabel, ...existingReasons]
-          : existingReasons;
-
-      const features: BottleFeatures = {
-        ...extracted,
-        is_test: isTest,
-        capture_source: isTest ? captureSource : 'camera_stream',
-        liveness_verified: livenessVerified,
-        needs_manual_review:
-          extracted.object_verdict === 'plain_plastic_cup'
-            ? true
-            : extracted.needs_manual_review,
-        review_reasons: mergedReasons,
-      };
-
-      setProcessingStage('Đang kiểm tra lượt trùng trong ca...');
-      let existingRows: Pick<Submission, 'id' | 'features' | 'status'>[] = [];
-
-      if (useRemote && supabase) {
-        const existingRes = await supabase
-          .from('submissions')
-          .select('id,features,status')
-          .eq('class_id', selectedClass.id)
-          .eq('work_date', nowClock.workDate)
-          .eq('session', activeSession);
-
-        if (existingRes.error) {
-          throw new Error('Không thể kiểm tra lượt nộp hiện có. Vui lòng thử lại.');
-        }
-
-        existingRows = ((existingRes.data ?? []) as Pick<
-          Submission,
-          'id' | 'features' | 'status'
-        >[]).filter((row) => Boolean(row.features?.is_test) === isTest);
-      } else if (isTest) {
-        existingRows = getDemoSubmissions({
-          classId: selectedClass.id,
-          workDate: nowClock.workDate,
-          session: activeSession,
-        });
-      }
-
-      const existingRowsActive = existingRows.filter((row) => row.status !== 'rejected');
-
-      const dupResult = evaluateDuplicateAgainstSession(
-        features,
-        existingRowsActive,
-        activeSettings.dup_threshold
-      );
-
-      // Quota counts ONLY approved + pending entries (never rejected or test entries)
-      const totalAfter = existingRowsActive.length + 1;
-      const isOverQuotaFlag = totalAfter > selectedClass.max_students;
-
-      // Auto-approve when confidence_score >= 70 AND zero warnings
-      const hasAnyWarning =
-        dupResult.isDuplicate ||
-        isOverQuotaFlag ||
-        features.object_verdict === 'plain_plastic_cup' ||
-        features.object_verdict === 'empty_frame' ||
-        (features.review_reasons ?? []).length > 0;
-      const confidenceScore = features.confidence_score ?? 0;
-      const initialStatus: SubmissionStatus =
-        !hasAnyWarning && confidenceScore >= 70 ? 'approved' : 'pending';
-
-      const finalFeatures: BottleFeatures = {
-        ...features,
-        auto_approved: initialStatus === 'approved',
-        needs_manual_review: initialStatus !== 'approved',
-      };
-
-      let insertedId = '';
-      if (useRemote && supabase) {
-        setProcessingStage('Đang gửi kết quả ghi nhận...');
-        const insertRes = await supabase
-          .from('submissions')
-          .insert({
-            class_id: selectedClass.id,
-            work_date: nowClock.workDate,
-            session: activeSession,
-            features: finalFeatures,
-            is_duplicate_flag: dupResult.isDuplicate,
-            is_over_quota_flag: isOverQuotaFlag,
-            status: initialStatus,
-          })
-          .select('id')
-          .limit(1);
-
-        if (insertRes.error) {
-          throw new Error('Không thể lưu lượt ghi nhận lúc này. Vui lòng thử lại.');
-        }
-        insertedId = (insertRes.data?.[0]?.id as string | undefined) ?? '';
-      } else {
-        setProcessingStage('Đang lưu lượt chụp thử trên máy...');
-        const created = insertDemoSubmission({
-          class_id: selectedClass.id,
-          work_date: nowClock.workDate,
-          session: activeSession,
-          features: finalFeatures,
-          is_duplicate_flag: dupResult.isDuplicate,
-          is_over_quota_flag: isOverQuotaFlag,
-          status: initialStatus,
-        });
-        insertedId = created.id;
-      }
-
-      setSessionCount(totalAfter);
-      setCooldownLeft(isTest ? COOLDOWN_SECONDS_TEST : COOLDOWN_SECONDS_LIVE);
-      setOutcome({
-        submissionId: insertedId,
-        isTest,
-        status: initialStatus,
-        className: selectedClass.name,
-        workDate: nowClock.workDate,
-        session: activeSession,
-        points: activeSettings.points_per_cup,
-        features: finalFeatures,
-        isDuplicateFlag: dupResult.isDuplicate,
-        isOverQuotaFlag,
-        sessionTotalAfter: totalAfter,
-        maxStudents: selectedClass.max_students,
-      });
-      // Immediately bring the confirmation card into view at the top of the page
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return true;
-    },
-    [selectedClass, canOperate, useRemote, isTest, settings]
-  );
-
-  const handleOpenCamera = async () => {
-    if (!canCapture || cooldownLeft > 0) return;
+  const openCamera = useCallback(async () => {
     setCameraError(null);
     setSubmitError(null);
-    setRejectedAttempt(null);
-    setUploadDiagnostic(null);
-    setOutcome(null);
-    stableCountRef.current = 0;
-    autoLockRef.current = false;
-    phaseRef.current = 'front';
-    dhashFrontRef.current = null;
-    bodyHashFrontRef.current = null;
-    frontFeaturesRef.current = null;
-    manualStepRef.current = false;
-    rotateConfirmRef.current = 0;
-    staticTicksRef.current = 0;
-    lostObjectTicksRef.current = 0;
-    setLivenessPhase('front');
-    setScanProgress(0);
-    setRotationPrompt(null);
-    setManualSameAngleWarn(false);
-    setLiveHint(null);
+    setRejectedOutcome(null);
+    setApprovedOutcome(null);
+    setUploadError(null);
 
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    if (!selectedClass) {
+      setSubmitError('Vui lòng chọn lớp trước khi mở camera.');
+      return;
+    }
+
+    if (!isTest && !shiftEval.isAllowedNow) {
+      setSubmitError(shiftEval.reason ?? 'Hiện chưa đúng ca học của lớp.');
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError(
-        'Thiết bị hoặc trình duyệt này chưa hỗ trợ mở camera trực tiếp. Hãy mở bằng Chrome hoặc Safari trên điện thoại có camera.'
+        'Trình duyệt không hỗ trợ mở camera trực tiếp. Hãy dùng Chrome hoặc Safari bản mới và cấp quyền camera.'
       );
       return;
     }
 
-    setCameraStarting(true);
+    clearSnapshots();
+    setCameraOpen(true);
+    setCameraReady(false);
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
+          width: { ideal: 960 },
           height: { ideal: 1280 },
         },
         audio: false,
       });
       streamRef.current = stream;
-      setCameraReady(false);
-      setCameraOpen(true);
-    } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setCameraError(
-          'Trình duyệt chưa được cấp quyền camera. Hãy nhấn vào biểu tượng ổ khóa / cài đặt cạnh thanh địa chỉ, bật quyền "Máy ảnh (Camera)" rồi bấm "Thử mở lại camera".'
-        );
-      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-        setCameraError(
-          'Không tìm thấy camera trên thiết bị này. Vui lòng dùng điện thoại có camera sau để quét bình/ca nước.'
-        );
-      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
-        setCameraError(
-          'Camera đang bận ở một ứng dụng hoặc thẻ khác. Hãy đóng các ứng dụng đang dùng camera rồi thử lại.'
-        );
-      } else {
-        setCameraError(
-          'Không thể mở camera lúc này. Vui lòng kiểm tra quyền truy cập máy ảnh và thử lại.'
-        );
-      }
-    } finally {
-      setCameraStarting(false);
-    }
-  };
-
-  // 2-Phase Liveness Auto-Scan Loop:
-  // Phase 1 (Front): lock dhash_front (0% -> 50%)
-  // Phase 2 (Rotate): verify natural object rotation vs static photo (50% -> 100%)
-  useEffect(() => {
-    if (!cameraOpen || !cameraReady || processing) return;
-
-    const timer = window.setInterval(async () => {
-      if (autoLockRef.current || !videoRef.current || !cameraReady) return;
       const videoEl = videoRef.current;
-      if (videoEl.readyState < 2 || !videoEl.videoWidth) return;
-
-      try {
-        const rect = videoEl.getBoundingClientRect();
-        const { features: frameFeatures, cylinder } = extractLiveFrameWithContour(
-          videoEl,
-          rect.width,
-          rect.height
-        );
-        drawLiveCylinder(overlayCanvasRef.current, cylinder, phaseRef.current);
-        const hint = evaluateLiveScanFrame(frameFeatures);
-        setLiveHint(hint);
-
-        if (phaseRef.current === 'front') {
-          if (hint.canAutoCapture && cylinder) {
-            stableCountRef.current += 1;
-            const pct = Math.min(
-              50,
-              Math.round((stableCountRef.current / REQUIRED_FRONT_FRAMES) * 50)
-            );
-            setScanProgress(pct);
-
-            if (stableCountRef.current >= REQUIRED_FRONT_FRAMES) {
-              // Lock front view and rest ~1.2s calmly before starting Step 2 rotation tracking
-              dhashFrontRef.current = frameFeatures.dhash_64 ?? frameFeatures.dhash;
-              bodyHashFrontRef.current =
-                frameFeatures.dhash_body ?? frameFeatures.dhash_64 ?? frameFeatures.dhash;
-              frontFeaturesRef.current = frameFeatures;
-              manualStepRef.current = false;
-              pauseUntilRef.current = Date.now() + PAUSE_AFTER_STEP1_MS;
-              phaseRef.current = 'pause';
-              rotateConfirmRef.current = 0;
-              staticTicksRef.current = 0;
-              lostObjectTicksRef.current = 0;
-              setLivenessPhase('pause');
-              setScanProgress(50);
-              setManualSameAngleWarn(false);
-              setRotationPrompt('Đã khóa mặt trước! Nghỉ 1 giây rồi xoay nhẹ bình/ca...');
-            }
-          } else {
-            stableCountRef.current = 0;
-            setScanProgress(0);
-          }
-          return;
-        }
-
-        if (phaseRef.current === 'pause') {
-          if (Date.now() >= pauseUntilRef.current) {
-            phaseRef.current = 'rotate';
-            setLivenessPhase('rotate');
-            setRotationPrompt('Bước 2/2: Xoay nhẹ bình/ca sang trái hoặc phải (~1/3 vòng)');
-          }
-          return;
-        }
-
-        if (phaseRef.current === 'rotate') {
-          if (frameFeatures.object_verdict === 'empty_frame') {
-            // Do not auto-reset Step 1 while the user is actively holding a manual 2-step capture
-            if (!manualStepRef.current) {
-              lostObjectTicksRef.current += 1;
-              if (lostObjectTicksRef.current >= 6) {
-                phaseRef.current = 'front';
-                stableCountRef.current = 0;
-                dhashFrontRef.current = null;
-                bodyHashFrontRef.current = null;
-                frontFeaturesRef.current = null;
-                rotateConfirmRef.current = 0;
-                staticTicksRef.current = 0;
-                setLivenessPhase('front');
-                setScanProgress(0);
-                setRotationPrompt(null);
-                setManualSameAngleWarn(false);
-              }
-            }
-            return;
-          }
-
-          lostObjectTicksRef.current = 0;
-
-          if (!hint.canAutoCapture || manualStepRef.current) {
-            return;
-          }
-
-          const frontFull = dhashFrontRef.current ?? '';
-          const frontBody = bodyHashFrontRef.current ?? frontFull;
-          const curFull = frameFeatures.dhash_64 ?? frameFeatures.dhash;
-          const curBody = frameFeatures.dhash_body ?? curFull;
-
-          const distFull = hammingDistanceHex(frontFull, curFull);
-          const distBody = hammingDistanceHex(frontBody, curBody);
-          const maxChange = Math.max(distFull, distBody);
-
-          if (maxChange >= ROTATION_MIN_DIFF && distFull <= ROTATION_MAX_DIFF) {
-            staticTicksRef.current = 0;
-            rotateConfirmRef.current += 1;
-            const stepPct = Math.min(
-              100,
-              50 + Math.round((rotateConfirmRef.current / REQUIRED_ROTATE_FRAMES) * 50)
-            );
-            setScanProgress(stepPct);
-            setRotationPrompt('Rất tốt! Giữ thêm một nhịp để hoàn tất...');
-
-            if (rotateConfirmRef.current >= REQUIRED_ROTATE_FRAMES) {
-              phaseRef.current = 'verified';
-              setLivenessPhase('verified');
-              setScanProgress(100);
-              autoLockRef.current = true;
-              setProcessing(true);
-              setSubmitError(null);
-              setRejectedAttempt(null);
-              setProcessingStage('Đã xác nhận xoay vật thật — đang gửi ghi nhận...');
-              try {
-                const saved = await processExtractedFeatures(
-                  frameFeatures,
-                  'camera_stream',
-                  true
-                );
-                stopCamera();
-                if (!saved) {
-                  autoLockRef.current = false;
-                }
-              } catch (err) {
-                stopCamera();
-                setSubmitError(
-                  err instanceof Error ? err.message : 'Không thể gửi lượt quét lúc này.'
-                );
-              } finally {
-                setProcessing(false);
-                setProcessingStage('');
-              }
-            }
-          } else if (maxChange < ROTATION_MIN_DIFF) {
-            staticTicksRef.current += 1;
-            rotateConfirmRef.current = 0;
-            setScanProgress(50);
-            if (staticTicksRef.current >= STATIC_REMIND_TICKS) {
-              setRotationPrompt('Hãy xoay nhẹ ca/bình để xác nhận vật thật');
-            }
-          } else {
-            // Sudden huge scene swap — update front reference gently instead of accepting
-            dhashFrontRef.current = curFull;
-            bodyHashFrontRef.current = curBody;
-            rotateConfirmRef.current = 0;
-            setScanProgress(50);
-            setRotationPrompt('Giữ cùng một bình/ca và xoay nhẹ sang bên');
-          }
-        }
-      } catch {
-        // Ignore transient unready frames
+      if (videoEl) {
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        setCameraReady(true);
       }
-    }, SCAN_INTERVAL_MS);
+    } catch {
+      setCameraOpen(false);
+      setCameraReady(false);
+      setCameraError(
+        'Không thể mở camera. Vui lòng cấp quyền camera trong cài đặt trình duyệt rồi bấm thử lại.'
+      );
+    }
+  }, [selectedClass, isTest, shiftEval, clearSnapshots]);
 
-    return () => window.clearInterval(timer);
-  }, [cameraOpen, cameraReady, processing, processExtractedFeatures, stopCamera]);
+  // Phase 1 ONLY: lightweight near/far framing guide.
+  // Never calls AI and never auto-captures!
+  useEffect(() => {
+    if (!cameraOpen || !cameraReady) return;
+    if (phase !== 'align_front' && phase !== 'align_rotate') return;
 
-  const handleRestartManualStep1 = () => {
-    phaseRef.current = 'front';
-    stableCountRef.current = 0;
-    dhashFrontRef.current = null;
-    bodyHashFrontRef.current = null;
-    frontFeaturesRef.current = null;
-    manualStepRef.current = false;
-    rotateConfirmRef.current = 0;
-    staticTicksRef.current = 0;
-    lostObjectTicksRef.current = 0;
-    setLivenessPhase('front');
-    setScanProgress(0);
-    setRotationPrompt(null);
-    setManualSameAngleWarn(false);
-    setSubmitError(null);
-    setRejectedAttempt(null);
-  };
-
-  // True 2-step manual shutter flow:
-  // Step 1 locks the front angle and prompts user to rotate.
-  // Step 2 captures the rotated angle and verifies angle change before submitting.
-  const handleManualCapture = async () => {
-    const videoEl = videoRef.current;
-    if (!videoEl || !cameraReady || processing || autoLockRef.current) return;
-
-    setSubmitError(null);
-    setRejectedAttempt(null);
-
-    try {
+    const checkOnce = () => {
+      const videoEl = videoRef.current;
+      if (!videoEl || videoEl.readyState < 2) return;
       const rect = videoEl.getBoundingClientRect();
-      const extracted = extractBottleFeaturesFromVideo(videoEl, rect.width, rect.height);
+      const result = runFramePreCheck(
+        videoEl,
+        rect.width,
+        rect.height,
+        prevSigRef.current,
+        frozenTicksRef.current
+      );
+      if (result.frameDelta < APP_CONFIG.SCAN_GUIDE.minLiveFrameDelta) {
+        frozenTicksRef.current += 1;
+      } else {
+        frozenTicksRef.current = 0;
+      }
+      prevSigRef.current = result.signature;
+      setFrameCode(result.code);
+      setFrameMessage(result.message);
+    };
 
-      // Step 1: Capture front view and transition cleanly to Step 2 (rotate)
-      if (phaseRef.current === 'front') {
-        if (extracted.object_verdict === 'empty_frame' && !isTest) {
-          setRotationPrompt(
-            'Chưa thấy bình/ca rõ trong viền bo tròn — đặt gọn vào giữa rồi bấm Chụp bước 1'
-          );
-          return;
+    checkOnce();
+    const id = window.setInterval(checkOnce, APP_CONFIG.SCAN_GUIDE.alignCheckIntervalMs);
+    return () => window.clearInterval(id);
+  }, [cameraOpen, cameraReady, phase]);
+
+  // Phase 2: Run Teachable Machine AI strictly once on the 2 discrete captured photos
+  const runAiOnCapturedPair = useCallback(
+    async (
+      frontCanvas: HTMLCanvasElement,
+      rotateCanvas: HTMLCanvasElement,
+      source: CaptureSource,
+      frontHash: string,
+      rotateHash: string
+    ) => {
+      if (!selectedClass) return;
+      setPhase('analyzing');
+      setProcessing(true);
+      setCaptureNotice(null);
+
+      let prediction: AiPredictionResult;
+      let secondary: SecondaryFeatureResult;
+      try {
+        // Compute local-only 3-zone color signature & body/base ratio BEFORE disposing canvases
+        secondary = extractBottleSecondaryFeatures(frontCanvas);
+        prediction = await predictTwoFrames(frontCanvas, rotateCanvas);
+      } catch (err) {
+        disposeCanvas(frontCanvas);
+        disposeCanvas(rotateCanvas);
+        frontCanvasRef.current = null;
+        setFrontCapturedPreview(null);
+        setProcessing(false);
+        stopCamera();
+        setRejectedOutcome({
+          title: 'Chưa thể chạy AI',
+          reason:
+            err instanceof Error
+              ? err.message
+              : 'Lỗi tải hoặc chạy mô hình AI. Vui lòng thử lại.',
+        });
+        return;
+      } finally {
+        // STRICT PRIVACY: immediately wipe pixel buffers after inference
+        disposeCanvas(frontCanvas);
+        disposeCanvas(rotateCanvas);
+        frontCanvasRef.current = null;
+        setFrontCapturedPreview(null);
+      }
+
+      const outOfShiftSandbox = isTest && !shiftEval.isAllowedNow;
+      const effectiveSession: SessionType =
+        shiftEval.activeSession ?? getAllowedSessionForClass(selectedClass.name, gradeShifts);
+      const minPct = Math.round(APP_CONFIG.AI_MIN_CONFIDENCE * 100);
+      const minMarginPct = Math.round(APP_CONFIG.AI_MIN_MARGIN * 100);
+      const validPct = Math.round(prediction.scores.binh_ca_nhan * 100);
+      const invalidPct = Math.round(prediction.scores.khong_hop_le * 100);
+      const marginPct = Math.round(prediction.margin * 100);
+
+      if (!isTest && !shiftEval.isAllowedNow) {
+        setProcessing(false);
+        stopCamera();
+        setRejectedOutcome({
+          title: 'Ngoài ca ghi nhận',
+          reason: shiftEval.reason ?? 'Hiện chưa đúng ca học của lớp.',
+          confidence: prediction.confidence,
+          margin: prediction.margin,
+          scores: prediction.scores,
+        });
+        return;
+      }
+
+      // Strict AI 2-class auto-approval: binh_ca_nhan >= 70% AND (binh_ca_nhan - khong_hop_le) >= 25%
+      if (!prediction.isValid) {
+        setProcessing(false);
+        stopCamera();
+        let reason: string;
+        if (prediction.rejectReason === 'invalid_label') {
+          reason = `AI nhận diện không hợp lệ (${invalidPct}%). Hãy đặt bình/ca cá nhân rõ nét vào giữa khung rồi chụp lại.`;
+        } else if (prediction.rejectReason === 'low_margin') {
+          reason = `Chênh lệch 2 nhãn chưa đạt ${minMarginPct}% (hiện tại: ${marginPct}%). Hãy đặt bình rõ ràng vào vùng trung tâm và chụp lại.`;
+        } else {
+          reason = `Điểm bình cá nhân chưa đạt ${minPct}% (hiện tại: ${validPct}%). Hãy chọn nơi đủ sáng, đặt bình vào giữa khung rồi chụp lại.`;
         }
-        dhashFrontRef.current = extracted.dhash_64 ?? extracted.dhash;
-        bodyHashFrontRef.current =
-          extracted.dhash_body ?? extracted.dhash_64 ?? extracted.dhash;
-        frontFeaturesRef.current = extracted;
-        manualStepRef.current = true;
-        phaseRef.current = 'rotate';
-        setLivenessPhase('rotate');
-        setScanProgress(50);
-        setManualSameAngleWarn(false);
-        setRotationPrompt(
-          'Đã chụp bước 1! Hãy xoay nhẹ bình/ca sang trái hoặc phải (~1/3 vòng) rồi bấm Chụp bước 2'
-        );
+        setRejectedOutcome({
+          title: 'Chưa đạt yêu cầu',
+          reason,
+          confidence: prediction.confidence,
+          margin: prediction.margin,
+          scores: prediction.scores,
+        });
         return;
       }
 
-      // Step 2: Capture rotated view and compare against Step 1
-      const frontFull = dhashFrontRef.current ?? '';
-      const frontBody = bodyHashFrontRef.current ?? frontFull;
-      const curFull = extracted.dhash_64 ?? extracted.dhash;
-      const curBody = extracted.dhash_body ?? curFull;
-      const distFull = hammingDistanceHex(frontFull, curFull);
-      const distBody = hammingDistanceHex(frontBody, curBody);
-      const maxChange = Math.max(distFull, distBody);
-
-      if (maxChange < MANUAL_ROTATION_MIN_DIFF) {
-        setManualSameAngleWarn(true);
-        setRotationPrompt(
-          'Góc chụp gần giống bước 1 — hãy xoay bình/ca sang bên một chút rồi bấm Chụp bước 2'
-        );
+      if (APP_CONFIG.SECONDARY_CHECK.enabled && !secondary.passed) {
+        setProcessing(false);
+        stopCamera();
+        setRejectedOutcome({
+          title: 'Chưa đạt kiểm tra phụ',
+          reason:
+            secondary.reason ??
+            'Đặc trưng ảnh chưa rõ nét. Hãy đặt bình ngay giữa khung và chụp lại.',
+          confidence: prediction.confidence,
+          margin: prediction.margin,
+          scores: prediction.scores,
+        });
         return;
       }
 
-      phaseRef.current = 'verified';
-      setLivenessPhase('verified');
-      setScanProgress(100);
-      autoLockRef.current = true;
-      setProcessing(true);
-      setOutcome(null);
-      setProcessingStage('Đã ghi nhận 2 góc — đang gửi kết quả...');
+      // Layer 3: Duplicate bottle check by 3-zone color signature (same class + session + date UTC+7)
+      let isDuplicateFlag = false;
+      let dupSimilarity = 0;
+      if (APP_CONFIG.DUPLICATE_CHECK.enabled) {
+        try {
+          let existing: Array<{ id: string; signature?: SubmissionMetadata['color_sig_3zone'] }> = [];
+          if (!useRemote) {
+            existing = getDemoSubmissions({
+              classId: selectedClass.id,
+              workDate: clock.workDate,
+              session: effectiveSession,
+            })
+              .filter((s) => s.status === 'approved')
+              .map((s) => ({ id: s.id, signature: s.features?.color_sig_3zone }));
+          } else if (supabase) {
+            const { data: rows } = await supabase
+              .from('submissions')
+              .select('id,features')
+              .eq('class_id', selectedClass.id)
+              .eq('work_date', clock.workDate)
+              .eq('session', effectiveSession)
+              .eq('status', 'approved')
+              .limit(200);
+            existing = (rows ?? []).map((r) => ({
+              id: String(r.id),
+              signature: (r.features as SubmissionMetadata | null)?.color_sig_3zone,
+            }));
+          }
 
-      const livenessOk = distFull <= ROTATION_MAX_DIFF;
-      const targetFeatures =
-        extracted.object_verdict === 'empty_frame' && frontFeaturesRef.current
-          ? frontFeaturesRef.current
-          : extracted;
-      stopCamera();
-      await processExtractedFeatures(targetFeatures, 'camera_stream', livenessOk);
-    } catch (err) {
-      stopCamera();
-      setSubmitError(
-        err instanceof Error ? err.message : 'Có lỗi khi chụp ảnh từ camera. Vui lòng thử lại.'
-      );
-    } finally {
-      setProcessing(false);
-      setProcessingStage('');
-    }
-  };
-
-  // Fallback submit if user genuinely couldn't pass manual rotation diff (sent to pending review)
-  const handleForceSubmitUnverified = async () => {
-    const front = frontFeaturesRef.current;
-    if (!front || processing || autoLockRef.current) return;
-    autoLockRef.current = true;
-    setProcessing(true);
-    setSubmitError(null);
-    setOutcome(null);
-    setProcessingStage('Đang gửi lượt chụp chờ thầy cô duyệt...');
-    try {
-      stopCamera();
-      await processExtractedFeatures(front, 'camera_stream', false);
-    } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : 'Có lỗi khi gửi lượt chụp. Vui lòng thử lại.'
-      );
-    } finally {
-      setProcessing(false);
-      setProcessingStage('');
-    }
-  };
-
-  // Test-mode only file handler (NEVER executed in Official mode; liveness_verified = false)
-  const handleUploadedFile = useCallback(
-    async (file: File) => {
-      if (!isTest) {
-        setSubmitError('Bản chính thức chỉ nhận ảnh quét trực tiếp từ camera.');
-        return;
-      }
-      if (!canCapture) return;
-      if (!file.type.startsWith('image/')) {
-        setSubmitError('Tệp vừa chọn không phải hình ảnh hợp lệ.');
-        return;
+          const dupResult = findDuplicateByThreeZoneSignature(secondary.signature, existing);
+          dupSimilarity = dupResult.maxSimilarity;
+          if (dupResult.isDuplicate) {
+            if (APP_CONFIG.DUPLICATE_CHECK.action === 'block') {
+              const simPct = Math.round(dupResult.maxSimilarity * 100);
+              setProcessing(false);
+              stopCamera();
+              setRejectedOutcome({
+                title: 'Nghi ngờ trùng bình',
+                reason: `Bình này có màu 3 vùng (nắp / thân / đáy) giống ${simPct}% với một lượt đã ghi nhận của lớp ${selectedClass.name} trong cùng ca hôm nay.`,
+                confidence: prediction.confidence,
+                scores: prediction.scores,
+              });
+              return;
+            }
+            isDuplicateFlag = true;
+          }
+        } catch {
+          // Non-blocking fallback if duplicate query fails transiently
+        }
       }
 
-      stopCamera();
-      setProcessing(true);
-      setSubmitError(null);
-      setRejectedAttempt(null);
-      setOutcome(null);
-      setCameraError(null);
-      setUploadDiagnostic(null);
+      const pointsEarned = Math.max(1, settings.points_per_cup || 1);
+      const metadata: SubmissionMetadata = {
+        algorithm: 'tm-tfjs-v1',
+        ai_label: prediction.topLabel,
+        ai_confidence: prediction.confidence,
+        ai_scores: prediction.scores,
+        ai_margin: prediction.margin,
+        crop_ratio: APP_CONFIG.CENTER_CROP.widthRatio,
+        ai_front_scores: prediction.frontScores,
+        ai_rotate_scores: prediction.rotateScores,
+        liveness_verified: true,
+        secondary_check_passed: secondary.passed,
+        body_base_ratio: secondary.bodyToBaseRatio,
+        color_sig_3zone: secondary.signature,
+        dup_similarity: dupSimilarity > 0 ? Number(dupSimilarity.toFixed(4)) : undefined,
+        is_test: isTest,
+        out_of_shift_sandbox: outOfShiftSandbox || undefined,
+        capture_source: source,
+        points: pointsEarned,
+        dhash: frontHash,
+        dhash_front: frontHash,
+        dhash_rotate: rotateHash,
+        model_source: prediction.modelSource,
+        extracted_at: new Date().toISOString(),
+      };
 
       try {
-        setProcessingStage('Đang phân tích ảnh mẫu trên máy...');
-        const extracted = await extractBottleFeaturesFromFile(file);
-        const hint = evaluateLiveScanFrame(extracted);
-        setUploadDiagnostic(hint);
-        await processExtractedFeatures(extracted, 'file_upload', false);
+        if (!useRemote) {
+          insertDemoSubmission({
+            class_id: selectedClass.id,
+            work_date: clock.workDate,
+            session: effectiveSession,
+            features: metadata,
+            is_duplicate_flag: isDuplicateFlag,
+          });
+        } else if (supabase) {
+          const { error } = await supabase.from('submissions').insert({
+            class_id: selectedClass.id,
+            work_date: clock.workDate,
+            session: effectiveSession,
+            features: metadata,
+            is_duplicate_flag: isDuplicateFlag,
+            is_over_quota_flag: false,
+            status: 'approved',
+          });
+          if (error) {
+            throw new Error('Không thể lưu điểm lên Supabase. Vui lòng thử lại.');
+          }
+        }
+
+        const toRgb = (z: { r: number; g: number; b: number }) => `rgb(${z.r}, ${z.g}, ${z.b})`;
+        setPhase('done');
+        stopCamera();
+        setApprovedOutcome({
+          className: selectedClass.name,
+          workDate: clock.workDate,
+          session: effectiveSession,
+          points: pointsEarned,
+          confidence: prediction.confidence,
+          margin: prediction.margin,
+          scores: prediction.scores,
+          bodyBaseRatio: secondary.bodyToBaseRatio,
+          zoneColors: {
+            top: toRgb(secondary.signature.top),
+            middle: toRgb(secondary.signature.middle),
+            bottom: toRgb(secondary.signature.bottom),
+          },
+          duplicateFlagged: isDuplicateFlag,
+          dupSimilarity,
+          outOfShiftSandbox,
+          isSundaySandbox: isTest && shiftEval.isSunday,
+          isTest,
+        });
+        setCooldownSec(
+          isTest
+            ? APP_CONFIG.SCAN_GUIDE.cooldownSecondsTest
+            : APP_CONFIG.SCAN_GUIDE.cooldownSecondsLive
+        );
+        void refreshClassTodayCount();
       } catch (err) {
+        stopCamera();
         setSubmitError(
-          err instanceof Error ? err.message : 'Có lỗi xảy ra khi xử lý ảnh. Vui lòng thử lại.'
+          err instanceof Error ? err.message : 'Không thể ghi nhận lượt chụp.'
         );
       } finally {
         setProcessing(false);
-        setProcessingStage('');
       }
     },
-    [isTest, canCapture, stopCamera, processExtractedFeatures]
+    [
+      selectedClass,
+      isTest,
+      shiftEval,
+      gradeShifts,
+      settings.points_per_cup,
+      useRemote,
+      clock.workDate,
+      stopCamera,
+      refreshClassTodayCount,
+    ]
   );
 
-  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (file) {
-      handleUploadedFile(file);
-    }
-  };
+  // User clicks Shutter Button:
+  // Step 1 -> captures front view cleanly
+  // Step 2 -> captures rotated view cleanly -> immediately triggers Phase 2 AI once
+  const handleShutterClick = () => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !cameraReady || processing) return;
 
-  // Block clipboard paste in Official mode, allow in Test mode
-  useEffect(() => {
-    const onPaste = (event: ClipboardEvent) => {
-      const items = event.clipboardData?.items;
-      if (!items) return;
-      let imageFile: File | null = null;
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].type.startsWith('image/')) {
-          imageFile = items[i].getAsFile();
-          break;
-        }
-      }
-      if (!imageFile) return;
+    const rect = videoEl.getBoundingClientRect();
+    const check = runFramePreCheck(videoEl, rect.width, rect.height, prevSigRef.current, 0);
+    setFrameCode(check.code);
+    setFrameMessage(check.message);
 
-      event.preventDefault();
-      if (!isTest) {
-        setRejectedAttempt(null);
-        setSubmitError(
-          'Bản chính thức chỉ chấp nhận quét trực tiếp từ camera sau, không hỗ trợ dán ảnh.'
-        );
-        return;
-      }
-      handleUploadedFile(imageFile);
-    };
-
-    window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
-  }, [isTest, handleUploadedFile]);
-
-  const handleDragOver = (event: DragEvent<HTMLElement>) => {
-    event.preventDefault();
-    if (isTest && canCapture) setIsDragging(true);
-  };
-
-  const handleDragLeave = (event: DragEvent<HTMLElement>) => {
-    event.preventDefault();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (event: DragEvent<HTMLElement>) => {
-    event.preventDefault();
-    setIsDragging(false);
-    const file = event.dataTransfer.files?.[0];
-    if (!file) return;
-
-    if (!isTest) {
-      setRejectedAttempt(null);
-      setSubmitError(
-        'Bản chính thức chỉ chấp nhận quét trực tiếp từ camera sau, không hỗ trợ kéo-thả ảnh.'
-      );
+    if (check.code === 'frozen') {
+      setCaptureNotice(check.message);
       return;
     }
-    handleUploadedFile(file);
+
+    setCaptureNotice(null);
+
+    if (phase === 'align_front') {
+      try {
+        const frontCanvas = captureGuideFrameCanvas(videoEl, rect.width, rect.height);
+        disposeCanvas(frontCanvasRef.current);
+        frontCanvasRef.current = frontCanvas;
+        frontDHashRef.current = check.dhash;
+        // Tiny ephemeral preview thumbnail held in memory only until Phase 2 ends
+        setFrontCapturedPreview(frontCanvas.toDataURL('image/jpeg', 0.6));
+        setPhase('align_rotate');
+      } catch {
+        setCaptureNotice('Chưa chụp được ảnh mặt trước, hãy thử lại.');
+      }
+      return;
+    }
+
+    if (phase === 'align_rotate') {
+      const frontCanvas = frontCanvasRef.current;
+      const frontHash = frontDHashRef.current;
+      if (!frontCanvas || !frontHash) {
+        setPhase('align_front');
+        return;
+      }
+
+      const diff = hammingDistanceHex(frontHash, check.dhash);
+      if (diff < APP_CONFIG.SCAN_GUIDE.rotationMinDiff) {
+        setCaptureNotice('Góc chụp còn quá giống ảnh 1 — hãy xoay nhẹ bình khoảng 1/3 vòng rồi bấm chụp lại.');
+        return;
+      }
+
+      try {
+        const rotateCanvas = captureGuideFrameCanvas(videoEl, rect.width, rect.height);
+        void runAiOnCapturedPair(frontCanvas, rotateCanvas, 'camera_stream', frontHash, check.dhash);
+      } catch {
+        setCaptureNotice('Chưa chụp được ảnh góc xoay, hãy thử lại.');
+      }
+    }
   };
 
-  const quotaReached =
-    selectedClass !== null &&
-    sessionCount !== null &&
-    sessionCount >= selectedClass.max_students;
+  const handleRetakeFront = () => {
+    disposeCanvas(frontCanvasRef.current);
+    frontCanvasRef.current = null;
+    frontDHashRef.current = null;
+    setFrontCapturedPreview(null);
+    setCaptureNotice(null);
+    setPhase('align_front');
+  };
 
-  const isScanWarning =
-    liveHint?.state === 'empty' || liveHint?.state === 'cup_warning';
+  // Sandbox-only 2-photo upload test
+  const processUploadedFile = async (file: File) => {
+    if (!isTest || !selectedClass || modelStatus !== 'ready' || processing) return;
+    setUploadError(null);
+    setRejectedOutcome(null);
+    setApprovedOutcome(null);
+
+    if (!file.type.startsWith('image/')) {
+      setUploadError('Vui lòng chọn tệp hình ảnh hợp lệ.');
+      return;
+    }
+
+    if (!pendingUploadFront) {
+      setPendingUploadFront(file);
+      return;
+    }
+
+    setProcessing(true);
+    try {
+      const [c1, c2] = await Promise.all([
+        fileToModelCanvas(pendingUploadFront),
+        fileToModelCanvas(file),
+      ]);
+      setPendingUploadFront(null);
+      await runAiOnCapturedPair(c1, c2, 'file_upload', 'upload-front', 'upload-rotate');
+    } catch (err) {
+      setProcessing(false);
+      setUploadError(err instanceof Error ? err.message : 'Không thể đọc ảnh thử.');
+    }
+  };
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) void processUploadedFile(file);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (!isTest) {
+      setSubmitError('Bản chính thức không cho phép kéo-thả ảnh. Vui lòng chụp bằng camera.');
+      return;
+    }
+    const file = e.dataTransfer.files?.[0];
+    if (file) void processUploadedFile(file);
+  };
+
+  const handleScanAgain = () => {
+    setApprovedOutcome(null);
+    setRejectedOutcome(null);
+    setSubmitError(null);
+    setUploadError(null);
+    clearSnapshots();
+    void openCamera();
+  };
+
+  const shiftBadgeText = useMemo(() => {
+    if (!selectedClass) return null;
+    const allowed = getAllowedSessionForClass(selectedClass.name, gradeShifts);
+    if (allowed === 'morning') {
+      return `Ca sáng (${settings.morning_start.slice(0, 5)}–${settings.morning_end.slice(0, 5)})`;
+    }
+    return `Ca chiều (${settings.afternoon_start.slice(0, 5)}–${settings.afternoon_end.slice(0, 5)})`;
+  }, [selectedClass, settings, gradeShifts]);
+
+  const canStartCamera =
+    Boolean(selectedClass) &&
+    cooldownSec === 0 &&
+    modelStatus === 'ready' &&
+    (isTest || shiftEval.isAllowedNow);
+
+  const isFrameReady = frameCode === 'ok';
 
   return (
     <div
-      className="space-y-6"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
+      className="max-w-2xl mx-auto space-y-5"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (isTest) setIsDragging(true);
+      }}
+      onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
-      {/* Confirmation card placed prominently at the TOP of the page */}
-      {outcome && (
-        <OutcomeCard
-          outcome={outcome}
-          cooldownLeft={cooldownLeft}
-          onScanNext={handleOpenCamera}
-          onClose={() => setOutcome(null)}
-        />
-      )}
+      {/* Clean Hero Intro */}
+      <section className="space-y-1.5">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+          Ghi nhận bình nước cá nhân
+        </h1>
+        <p className="text-sm text-slate-600">
+          {clock.weekdayLabel}, {clock.displayDate} · {clock.shortTime} (UTC+7)
+        </p>
+      </section>
 
-      {!useRemote && !isTest && (
-        <div
-          role="status"
-          className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3.5 text-sm text-amber-950 dark:text-amber-200"
-        >
-          Hệ thống chưa sẵn sàng ghi nhận chính thức. Bạn có thể chuyển sang{' '}
-          <strong>Bản thử nghiệm</strong> ở cuối trang để quét thử bình nước.
+      {/* AI Model Load Status Banner */}
+      {modelStatus === 'loading' && (
+        <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900 flex items-center gap-2.5">
+          <Loader2 className="w-4 h-4 shrink-0 animate-spin text-sky-600" />
+          <span>Đang tải mô hình AI... (chỉ mất vài giây ở lần đầu)</span>
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Main live scan card */}
-        <section
-          className={`lg:col-span-7 rounded-2xl border bg-white dark:bg-slate-900 p-5 sm:p-8 flex flex-col justify-between gap-6 transition-colors ${
-            isDragging && isTest
-              ? 'border-amber-500 ring-2 ring-amber-400/50'
-              : 'border-slate-200 dark:border-slate-800'
-          }`}
-        >
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span className="tabular-nums">Ngày {clock.displayDate}</span>
+      {modelStatus === 'error' && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 flex items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+            <span>{modelError ?? 'Không thể tải mô hình AI.'}</span>
+          </div>
+          <button
+            type="button"
+            onClick={startLoadModel}
+            className="min-h-[34px] px-3 rounded-lg bg-white border border-rose-200 text-xs font-medium text-rose-700 hover:bg-rose-100 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
+
+      {initError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          {initError}
+        </div>
+      )}
+
+      {/* Step 1: Class & Shift Selection */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">
+            1. Chọn lớp học
+          </h2>
+          {selectedClass && (
+            <span className="text-xs text-slate-500 tabular-nums">
+              Hôm nay: {classTodayCount} lượt
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <label htmlFor="class-select" className="sr-only">
+            Chọn lớp học
+          </label>
+          <select
+            id="class-select"
+            value={selectedClassId}
+            disabled={loadingInit || cameraOpen || processing}
+            onChange={(e) => {
+              setSelectedClassId(e.target.value);
+              setSubmitError(null);
+              setRejectedOutcome(null);
+              setApprovedOutcome(null);
+            }}
+            className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500 disabled:opacity-60"
+          >
+            {classes.length === 0 ? (
+              <option value="">
+                {loadingInit ? 'Đang tải danh sách lớp...' : 'Chưa có lớp học nào'}
+              </option>
+            ) : (
+              classes.map((cls) => (
+                <option key={cls.id} value={cls.id}>
+                  Lớp {cls.name}
+                </option>
+              ))
+            )}
+          </select>
+
+          {selectedClass && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 pt-1">
+              <Clock className="w-3.5 h-3.5 shrink-0 text-sky-600" />
+              <span>Khung giờ lớp {selectedClass.name}:</span>
+              <span className="font-medium text-slate-700">
+                {shiftBadgeText}
+              </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                {clock.timeText}
+              <span>Thi đua Thứ 2 – Thứ 7</span>
+            </div>
+          )}
+        </div>
+
+        {selectedClass && !shiftEval.isAllowedNow && (
+          <div
+            role="status"
+            className={`rounded-xl border px-3.5 py-2.5 text-sm flex items-start gap-2.5 ${
+              isTest
+                ? 'border-amber-200 bg-amber-50 text-amber-900'
+                : 'border-slate-200 bg-slate-50 text-slate-700'
+            }`}
+          >
+            <AlertCircle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                isTest ? 'text-amber-700' : 'text-sky-600'
+              }`}
+            />
+            <div className="space-y-0.5">
+              <p className="font-medium">
+                {isTest ? 'Ngoài ca (Sandbox) — vẫn cho phép thử nghiệm' : shiftEval.reason}
+              </p>
+              {isTest && shiftEval.reason && (
+                <p className="text-xs opacity-90">{shiftEval.reason}</p>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Step 2: Discrete 2-Phase Camera Capture + AI Verification */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">
+            2. Căn khung & chụp ảnh xác nhận
+          </h2>
+          <span className="text-xs text-slate-500">
+            Ngưỡng AI {Math.round(APP_CONFIG.AI_MIN_CONFIDENCE * 100)}%
+          </span>
+        </div>
+
+        {/* Result: Approved */}
+        {approvedOutcome && (
+          <div className="rounded-xl border border-sky-200 bg-sky-50 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-6 h-6 shrink-0 text-sky-600 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-sky-950">
+                  Đã ghi nhận hợp lệ (+{approvedOutcome.points} điểm)
+                </h3>
+                <p className="text-sm text-sky-900/80">
+                  Lớp {approvedOutcome.className} · {formatSessionLabel(approvedOutcome.session)} ·{' '}
+                  <span className="tabular-nums">
+                    AI tin cậy {Math.round(approvedOutcome.confidence * 100)}%
+                  </span>
+                </p>
+                {approvedOutcome.zoneColors && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-600">
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className="w-3 h-3 rounded-full border border-slate-300"
+                        style={{ backgroundColor: approvedOutcome.zoneColors.top }}
+                        aria-hidden="true"
+                      />
+                      Nắp
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className="w-3 h-3 rounded-full border border-slate-300"
+                        style={{ backgroundColor: approvedOutcome.zoneColors.middle }}
+                        aria-hidden="true"
+                      />
+                      Thân
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className="w-3 h-3 rounded-full border border-slate-300"
+                        style={{ backgroundColor: approvedOutcome.zoneColors.bottom }}
+                        aria-hidden="true"
+                      />
+                      Đáy
+                    </span>
+                    {typeof approvedOutcome.bodyBaseRatio === 'number' &&
+                      approvedOutcome.bodyBaseRatio > 0 && (
+                        <span className="tabular-nums text-slate-500">
+                          · Tỷ lệ thân/đáy {approvedOutcome.bodyBaseRatio.toFixed(2)}
+                        </span>
+                      )}
+                  </div>
+                )}
+                {approvedOutcome.duplicateFlagged && (
+                  <p className="text-xs font-medium text-amber-800">
+                    Gắn cờ kiểm tra: tương đồng màu 3 vùng{' '}
+                    {Math.round((approvedOutcome.dupSimilarity ?? 0) * 100)}%
+                  </p>
+                )}
+                {approvedOutcome.outOfShiftSandbox && (
+                  <p className="text-xs font-medium text-amber-800">
+                    Gắn nhãn: Ngoài ca (Sandbox)
+                    {approvedOutcome.isSundaySandbox ? ' · Chủ nhật không tính vào tuần thi đua' : ''}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-sky-200/70 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Bình cá nhân: {Math.round(approvedOutcome.scores.binh_ca_nhan * 100)}% · Không hợp lệ:{' '}
+                {Math.round(approvedOutcome.scores.khong_hop_le * 100)}% · Chênh lệch:{' '}
+                {Math.round(approvedOutcome.margin * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={handleScanAgain}
+                disabled={cooldownSec > 0}
+                className="min-h-[40px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>{cooldownSec > 0 ? `Chờ ${cooldownSec}s...` : 'Chụp lượt tiếp theo'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Result: Rejected immediately (nothing saved) */}
+        {rejectedOutcome && !approvedOutcome && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <XCircle className="w-6 h-6 shrink-0 text-rose-600 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-rose-950">
+                  {rejectedOutcome.title}
+                </h3>
+                <p className="text-sm text-rose-900/90">
+                  {rejectedOutcome.reason}
+                </p>
+                {rejectedOutcome.scores && (
+                  <p className="text-xs text-rose-800/80 tabular-nums pt-0.5">
+                    Bình cá nhân: {Math.round(rejectedOutcome.scores.binh_ca_nhan * 100)}% · Không hợp lệ:{' '}
+                    {Math.round(rejectedOutcome.scores.khong_hop_le * 100)}%
+                    {typeof rejectedOutcome.margin === 'number' &&
+                      ` · Chênh lệch: ${Math.round(rejectedOutcome.margin * 100)}%`}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={handleScanAgain}
+                className="min-h-[42px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Chụp lại</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Camera: Exact 65% Center Crop Guide -> Discrete Capture -> AI */}
+        {cameraOpen && !approvedOutcome && !rejectedOutcome && (
+          <div className="space-y-3">
+            <div className="relative w-full aspect-[3/4] max-h-[460px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-300">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                className="w-full h-full object-cover"
+              />
+
+              {/* Center Crop Guide Frame (matches exact crop region sent to AI) */}
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div
+                  className={`relative rounded-2xl border-2 transition-colors duration-200 ${
+                    phase === 'analyzing'
+                      ? 'border-sky-400 bg-sky-500/15'
+                      : isFrameReady
+                      ? 'border-sky-400'
+                      : 'border-white/85 border-dashed'
+                  }`}
+                  style={{
+                    width: `${Math.round(APP_CONFIG.CENTER_CROP.widthRatio * 100)}%`,
+                    height: `${Math.round(APP_CONFIG.CENTER_CROP.heightRatio * 100)}%`,
+                    boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.42)',
+                  }}
+                >
+                  <div className="absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-1 rounded-full bg-slate-900/75 text-white text-xs font-medium backdrop-blur-xs">
+                    {phase === 'align_front' && 'Ảnh 1/2: Đặt bình vào giữa khung'}
+                    {phase === 'align_rotate' && 'Ảnh 2/2: Xoay nhẹ bình'}
+                    {phase === 'analyzing' && 'Đang kiểm tra bằng AI...'}
+                  </div>
+
+                  {/* Subtle center crosshair label */}
+                  <div className="absolute -bottom-7 left-1/2 -translate-x-1/2 whitespace-nowrap text-[11px] font-medium text-white/90 drop-shadow-xs">
+                    Vùng cắt AI ({Math.round(APP_CONFIG.CENTER_CROP.widthRatio * 100)}% ×{' '}
+                    {Math.round(APP_CONFIG.CENTER_CROP.heightRatio * 100)}%)
+                  </div>
+                </div>
+              </div>
+
+              {/* Tiny ephemeral preview of shot 1 while student aligns shot 2 */}
+              {phase === 'align_rotate' && frontCapturedPreview && (
+                <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-lg bg-slate-900/75 p-1.5 backdrop-blur-xs border border-white/20">
+                  <img
+                    src={frontCapturedPreview}
+                    alt="Ảnh mặt trước đã chụp"
+                    className="w-10 h-10 rounded object-cover"
+                  />
+                  <span className="text-[11px] font-medium text-white pr-1.5">
+                    Đã chụp ảnh 1
+                  </span>
+                </div>
+              )}
+
+              {/* Phase 2 AI overlay while running inference */}
+              {phase === 'analyzing' && (
+                <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center gap-2 text-white">
+                  <Loader2 className="w-7 h-7 animate-spin text-sky-300" />
+                  <span className="text-sm font-medium">Đang phân tích 2 ảnh đã cắt trung tâm...</span>
+                </div>
+              )}
+            </div>
+
+            {/* Lightweight Framing Status Bar */}
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-sm flex items-center gap-2.5 transition-colors ${
+                phase === 'analyzing'
+                  ? 'border-sky-200 bg-sky-50 text-sky-900'
+                  : isFrameReady
+                  ? 'border-sky-200 bg-sky-50 text-sky-900'
+                  : 'border-amber-200 bg-amber-50 text-amber-900'
+              }`}
+            >
+              {phase === 'analyzing' ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin text-sky-600" />
+              ) : phase === 'align_rotate' && isFrameReady ? (
+                <RotateCw className="w-4 h-4 shrink-0 text-sky-600" />
+              ) : isFrameReady ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-sky-600" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+              )}
+              <span className="font-medium">
+                {phase === 'analyzing'
+                  ? 'Đang gửi 2 ảnh đã center-crop vào mô hình AI...'
+                  : phase === 'align_rotate' && isFrameReady
+                  ? 'Đã vào vùng trung tâm — Xoay nhẹ bình rồi bấm Chụp ảnh 2'
+                  : frameMessage}
               </span>
             </div>
 
-            <div className="space-y-2">
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
-                {isTest ? 'Quét thử bình / ca nước' : 'Quét ghi nhận bình / ca nước'}
-              </h1>
-              <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-                Đưa bình nước, bình giữ nhiệt hoặc ca có quai vào khung quét để tự động ghi nhận. Ảnh được phân tích ngay trên máy và không lưu ảnh gốc lên hệ thống.
-              </p>
-            </div>
-
-            <div
-              className={`rounded-xl border px-4 py-3.5 text-sm flex items-start gap-3 ${
-                effectiveSession
-                  ? isTest
-                    ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-100'
-                    : 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-950 dark:text-emerald-100'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-700 dark:text-slate-300'
-              }`}
-            >
-              {effectiveSession ? (
-                <Clock
-                  className={`w-4 h-4 shrink-0 mt-0.5 ${
-                    isTest
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-emerald-700 dark:text-emerald-400'
-                  }`}
-                />
-              ) : (
-                <Lock className="w-4 h-4 shrink-0 mt-0.5 text-slate-500 dark:text-slate-400" />
+              {captureNotice && (
+                <p className="text-xs font-medium text-rose-600 px-1">
+                  {captureNotice}
+                </p>
               )}
-              <div className="space-y-0.5">
-                <p className="font-semibold">
-                  {isTest && effectiveSession
-                    ? `Đang mở thử nghiệm tự do (${formatSessionLabel(effectiveSession)})`
-                    : windowState.statusMessage}
-                </p>
-                <p className="text-xs opacity-85">
-                  {isTest
-                    ? 'Hỗ trợ quét trực tiếp và tải ảnh mẫu kèm câu gợi ý chẩn đoán.'
-                    : windowState.nextWindowLabel}
-                </p>
-              </div>
-            </div>
-          </div>
 
-          <div className="space-y-5">
-            {initError && (
-              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 p-4 text-sm text-red-900 dark:text-red-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <span>{initError}</span>
+              {/* Discrete Capture Controls — always clickable when camera is ready */}
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={loadInitialData}
-                  className="min-h-[40px] px-3.5 py-1.5 rounded-lg border border-red-300 dark:border-red-800 text-xs font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 cursor-pointer"
+                  onClick={handleShutterClick}
+                  disabled={!cameraReady || processing || phase === 'analyzing'}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  Thử lại
+                  <Camera className="w-4 h-4" />
+                  <span>
+                    {phase === 'align_rotate'
+                      ? 'Chụp ảnh 2 (góc xoay)'
+                      : 'Chụp ảnh 1 (mặt trước)'}
+                  </span>
                 </button>
-              </div>
-            )}
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="class-select"
-                  className="text-sm font-medium text-slate-800 dark:text-slate-200"
+              {phase === 'align_rotate' && !processing && (
+                <button
+                  type="button"
+                  onClick={handleRetakeFront}
+                  className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-sm font-medium whitespace-nowrap cursor-pointer"
                 >
-                  Bước 1: Chọn lớp của bạn
-                </label>
-                {canOperate && (
-                  <button
-                    type="button"
-                    onClick={loadInitialData}
-                    disabled={loadingInit}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loadingInit ? 'animate-spin' : ''}`} />
-                    <span>Làm mới</span>
-                  </button>
-                )}
-              </div>
+                  Chụp lại ảnh 1
+                </button>
+              )}
 
-              <select
-                id="class-select"
-                value={selectedClassId}
-                onChange={(e) => {
-                  setSelectedClassId(e.target.value);
-                  setOutcome(null);
-                  setRejectedAttempt(null);
-                  setUploadDiagnostic(null);
-                  setSubmitError(null);
+              <button
+                type="button"
+                onClick={() => {
+                  stopCamera();
+                  clearSnapshots();
                 }}
-                disabled={!canOperate || loadingInit || classes.length === 0 || processing}
-                className="w-full min-h-[48px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-base font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 disabled:opacity-60 disabled:cursor-not-allowed"
+                disabled={processing}
+                className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-sm font-medium whitespace-nowrap cursor-pointer"
               >
-                {loadingInit && <option value="">Đang tải danh sách lớp...</option>}
-                {!loadingInit && classes.length === 0 && (
-                  <option value="">
-                    {canOperate ? 'Chưa có lớp nào trong hệ thống' : 'Hệ thống chưa sẵn sàng'}
-                  </option>
-                )}
-                {classes.map((cls) => (
-                  <option key={cls.id} value={cls.id}>
-                    Lớp {cls.name} (sĩ số {cls.max_students})
-                  </option>
-                ))}
-              </select>
-
-              {selectedClass && effectiveSession && (
-                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 pt-1">
-                  <span>
-                    {isTest ? 'Số lượt chụp thử' : 'Số lượt đã gửi'}{' '}
-                    {formatSessionLabel(effectiveSession).toLowerCase()} · lớp{' '}
-                    <strong className="text-slate-900 dark:text-slate-200">{selectedClass.name}</strong>
-                  </span>
-                  <span
-                    className={`font-mono font-medium tabular-nums ${
-                      quotaReached && !isTest
-                        ? 'text-amber-700 dark:text-amber-400'
-                        : 'text-slate-900 dark:text-slate-100'
-                    }`}
-                  >
-                    {loadingCount || sessionCount === null
-                      ? '—'
-                      : `${sessionCount} / ${selectedClass.max_students}`}
-                  </span>
-                </div>
-              )}
+                Đóng
+              </button>
             </div>
+          </div>
+        )}
 
-            <div className="space-y-3">
-              <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                Bước 2: {isTest ? 'Quét trực tiếp hoặc tải ảnh thử' : 'Quét trực tiếp bằng camera sau'}
-              </p>
+        {/* Default Idle State */}
+        {!cameraOpen && !approvedOutcome && !rejectedOutcome && (
+          <div className="space-y-4">
+            <div
+              className={`rounded-xl border p-6 text-center space-y-3 transition-colors ${
+                isDragging && isTest
+                  ? 'border-sky-500 bg-sky-50'
+                  : 'border-slate-200 bg-slate-50/70'
+              }`}
+            >
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center">
+                <Camera className="w-6 h-6" />
+              </div>
+              <div className="space-y-1 max-w-md mx-auto">
+                <p className="text-sm font-medium text-slate-900">
+                  Căn bình nằm gọn trong khung rồi bấm Chụp ảnh 2 góc
+                </p>
+                <p className="text-xs text-slate-500">
+                  Chụp ảnh mặt trước, xoay nhẹ 1/3 vòng chụp ảnh 2 — AI chỉ chạy sau khi bấm chụp, không lưu ảnh gốc.
+                </p>
+              </div>
 
-              {/* FaceID-style live scanner */}
-              {cameraOpen ? (
-                <div className="space-y-3">
-                  <div className="relative overflow-hidden rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-950 aspect-[3/4] sm:aspect-[4/3] max-h-[440px] mx-auto w-full">
-                    <video
-                      ref={videoRef}
-                      playsInline
-                      muted
-                      autoPlay
-                      onLoadedMetadata={() => setCameraReady(true)}
-                      className="w-full h-full object-cover"
+              <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void openCamera()}
+                  disabled={!canStartCamera}
+                  className="min-h-[46px] px-6 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>
+                    {cooldownSec > 0
+                      ? `Chờ ${cooldownSec}s để chụp lại`
+                      : modelStatus === 'loading'
+                      ? 'Đang tải mô hình AI...'
+                      : 'Mở camera chụp ảnh'}
+                  </span>
+                </button>
+
+                {/* Sandbox ONLY: optional 2-photo upload test */}
+                {isTest && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleFileChange}
+                      className="hidden"
                     />
-
-                    {/* Real-time contour canvas traced directly around the actual bottle/mug */}
-                    <canvas
-                      ref={overlayCanvasRef}
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 w-full h-full"
-                    />
-
-                    {/* Minimal status chip + subtle progress bar (no fake static bottle outline) */}
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-3.5"
+                    <button
+                      type="button"
+                      disabled={modelStatus !== 'ready' || processing || !selectedClass}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-sm font-medium inline-flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
                     >
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/65 text-white text-xs font-medium backdrop-blur-xs">
-                        {livenessPhase === 'verified' ? (
-                          'Đã xác nhận 2 góc!'
-                        ) : livenessPhase === 'pause' ? (
-                          'Đã khóa bước 1 — nghỉ 1 giây...'
-                        ) : livenessPhase === 'rotate' ? (
-                          <>
-                            <RotateCw className="w-3.5 h-3.5 text-sky-300" />
-                            <span>Bước 2/2: Xoay nhẹ sang trái/phải</span>
-                          </>
-                        ) : (
-                          'Bước 1/2: Hướng camera vào bình/ca'
-                        )}
+                      <Upload className="w-4 h-4" />
+                      <span>
+                        {pendingUploadFront ? 'Chọn ảnh thử thứ 2 (xoay)' : 'Tải 2 ảnh thử (Sandbox)'}
                       </span>
-
-                      <div className="w-40 h-1.5 rounded-full bg-black/45 overflow-hidden">
-                        <div
-                          className={`h-full transition-all duration-300 ${
-                            livenessPhase === 'verified'
-                              ? 'bg-emerald-400'
-                              : livenessPhase === 'rotate'
-                              ? 'bg-sky-400'
-                              : 'bg-amber-300'
-                          }`}
-                          style={{ width: `${scanProgress}%` }}
-                        />
-                      </div>
-                    </div>
-
-                    {!cameraReady && (
-                      <div className="absolute inset-0 flex items-center justify-center bg-slate-950/70 text-white text-sm">
-                        Đang khởi động camera sau...
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Single-line real-time guidance right below the scan frame */}
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className={`rounded-xl border px-3.5 py-2.5 text-sm font-medium text-center transition-colors ${
-                      livenessPhase === 'verified'
-                        ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
-                        : livenessPhase === 'pause'
-                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
-                        : livenessPhase === 'rotate'
-                        ? manualSameAngleWarn
-                          ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
-                          : 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-900 dark:text-sky-200'
-                        : isScanWarning
-                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
-                        : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    {(livenessPhase === 'rotate' || livenessPhase === 'pause') && rotationPrompt
-                      ? rotationPrompt
-                      : liveHint?.message ?? 'Hướng camera vào bình hoặc ca nước đứng thẳng'}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    {showManualFallback || livenessPhase === 'rotate' ? (
-                      <button
-                        type="button"
-                        onClick={handleManualCapture}
-                        disabled={!cameraReady || processing}
-                        className={`sm:col-span-2 min-h-[46px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                          livenessPhase === 'rotate'
-                            ? 'bg-sky-600 hover:bg-sky-700 text-white'
-                            : 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100'
-                        }`}
-                      >
-                        {livenessPhase === 'rotate' ? (
-                          <RotateCw className="w-4 h-4 shrink-0" />
-                        ) : (
-                          <Camera className="w-4 h-4 shrink-0" />
-                        )}
-                        <span>
-                          {processing
-                            ? 'Đang ghi nhận...'
-                            : livenessPhase === 'rotate'
-                            ? 'Chụp bước 2 (góc xoay)'
-                            : 'Chụp bước 1 (mặt trước)'}
-                        </span>
-                      </button>
-                    ) : (
-                      <div className="sm:col-span-2 min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 text-xs font-medium flex items-center justify-center">
-                        Đang tự động quét mặt trước...
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={stopCamera}
-                      disabled={processing}
-                      className="min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>Đóng</span>
                     </button>
-                  </div>
+                  </>
+                )}
+              </div>
 
-                  {livenessPhase === 'rotate' && (
-                    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={handleRestartManualStep1}
-                        disabled={processing}
-                        className="text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline underline-offset-2 cursor-pointer"
-                      >
-                        Chụp lại bước 1
-                      </button>
-                      {manualSameAngleWarn && (
-                        <button
-                          type="button"
-                          onClick={handleForceSubmitUnverified}
-                          disabled={processing}
-                          className="text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300 font-medium underline underline-offset-2 cursor-pointer"
-                        >
-                          Gửi luôn (chờ thầy cô duyệt)
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={handleOpenCamera}
-                    disabled={!canCapture || cameraStarting || cooldownLeft > 0}
-                    className={`w-full min-h-[54px] px-6 py-3.5 rounded-xl font-semibold text-base flex items-center justify-center gap-2.5 transition-all select-none ${
-                      canCapture && !cameraStarting && cooldownLeft === 0
-                        ? isTest
-                          ? 'bg-amber-600 hover:bg-amber-700 active:scale-[0.99] text-white cursor-pointer'
-                          : 'bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white cursor-pointer'
-                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                    }`}
-                  >
-                    {processing || cameraStarting ? (
-                      <>
-                        <RefreshCw className="w-5 h-5 animate-spin shrink-0" />
-                        <span>{cameraStarting ? 'Đang mở camera...' : 'Đang xử lý...'}</span>
-                      </>
-                    ) : cooldownLeft > 0 ? (
-                      <>
-                        <Clock className="w-5 h-5 shrink-0" />
-                        <span className="tabular-nums">
-                          Vui lòng chờ {cooldownLeft}s trước khi quét tiếp
-                        </span>
-                      </>
-                    ) : effectiveSession ? (
-                      <>
-                        <Camera className="w-5 h-5 shrink-0" />
-                        <span>
-                          {isTest ? 'Mở camera quét thử' : 'Bắt đầu quét bình / ca nước'}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="w-5 h-5 shrink-0" />
-                        <span>Đã khóa ngoài giờ chụp</span>
-                      </>
-                    )}
-                  </button>
-
-                  {/* Upload from device/gallery strictly rendered in Test mode ONLY */}
-                  {isTest && (
-                    <>
-                      <input
-                        ref={fileInputRef}
-                        id="test-file-upload-input"
-                        type="file"
-                        accept="image/*"
-                        onChange={handleFileInputChange}
-                        disabled={!canCapture}
-                        className="sr-only"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        disabled={!canCapture}
-                        className="w-full min-h-[46px] px-5 py-2.5 rounded-xl border border-amber-400 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100/80 dark:hover:bg-amber-950/50 text-amber-950 dark:text-amber-200 font-medium text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        <Upload className="w-4 h-4 shrink-0" />
-                        <span>Tải ảnh lên từ máy / thư viện</span>
-                      </button>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 text-center">
-                        Ở Bản thử nghiệm, bạn cũng có thể kéo-thả hoặc dán ảnh (Ctrl+V) vào khung này.
-                      </p>
-                      {uploadDiagnostic && !rejectedAttempt && !outcome && (
-                        <p className="text-xs text-center font-medium text-amber-900 dark:text-amber-300">
-                          Gợi ý góc chụp: {uploadDiagnostic.message}
-                        </p>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-
-              {cameraError && (
-                <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 p-4 text-sm text-amber-950 dark:text-amber-200 space-y-2.5">
-                  <p className="font-semibold">Chưa mở được camera</p>
-                  <p className="leading-relaxed">{cameraError}</p>
-                  {canCapture && (
-                    <button
-                      type="button"
-                      onClick={handleOpenCamera}
-                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white/80 dark:bg-slate-900 text-xs font-semibold text-amber-950 dark:text-amber-200 hover:bg-white cursor-pointer"
-                    >
-                      Thử mở lại camera
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {processingStage && (
-                <p className="text-xs text-center text-emerald-700 dark:text-emerald-400 font-medium">
-                  {processingStage}
-                </p>
-              )}
-
-              {quotaReached && effectiveSession && !isTest && !outcome && (
-                <p className="text-xs text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Lớp đã đạt {selectedClass?.max_students} lượt trong ca này. Nếu tiếp tục gửi, lượt này sẽ được đánh dấu vượt sĩ số để thầy cô xem xét.
-                  </span>
+              {isTest && pendingUploadFront && (
+                <p className="text-xs text-sky-700">
+                  Đã nhận ảnh mặt trước ({pendingUploadFront.name}). Chọn thêm ảnh góc xoay để chạy AI.
                 </p>
               )}
             </div>
-
-            {rejectedAttempt && (
-              <div
-                role="alert"
-                className="rounded-xl border border-red-300 dark:border-red-900/70 bg-red-50/85 dark:bg-red-950/35 p-4 text-sm text-red-950 dark:text-red-200 space-y-1.5"
-              >
-                <div className="flex items-center gap-2 font-semibold">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-700 dark:text-red-400" />
-                  <span>{rejectedAttempt.title}</span>
-                </div>
-                <p>{rejectedAttempt.reason}</p>
-                <p className="text-xs opacity-85">Gợi ý: {rejectedAttempt.hintMessage}</p>
-              </div>
-            )}
-
-            {submitError && (
-              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/30 p-4 text-sm text-red-900 dark:text-red-200">
-                {submitError}
-              </div>
-            )}
           </div>
-        </section>
+        )}
 
-        {/* Right info column */}
-        <aside className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 flex flex-col justify-between gap-6">
-          <div className="space-y-5">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Quy định ghi nhận
-            </h2>
-            <dl className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-slate-600 dark:text-slate-400">Ca sáng</dt>
-                <dd className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-100">
-                  {settings.morning_start.slice(0, 5)} – {settings.morning_end.slice(0, 5)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-slate-600 dark:text-slate-400">Ca chiều</dt>
-                <dd className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-100">
-                  {settings.afternoon_start.slice(0, 5)} – {settings.afternoon_end.slice(0, 5)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-slate-600 dark:text-slate-400">Vật dụng hợp lệ</dt>
-                <dd className="text-right text-slate-800 dark:text-slate-200 text-xs font-medium">
-                  Bình nước, bình giữ nhiệt, ca có quai
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-slate-600 dark:text-slate-400">Không chấp nhận</dt>
-                <dd className="text-right text-red-700 dark:text-red-400 text-xs font-medium">
-                  Khung trống, ly nhựa trơn không quai
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-slate-600 dark:text-slate-400">Điểm mỗi lượt duyệt</dt>
-                <dd className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-100">
-                  +{settings.points_per_cup} điểm
-                </dd>
-              </div>
-            </dl>
+        {cameraError && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            {cameraError}
           </div>
+        )}
 
-          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-sm text-slate-600 dark:text-slate-400">
-            <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>Quyền riêng tư học sinh</span>
-            </div>
-            <p className="leading-relaxed">
-              Ảnh được phân tích ngay trên máy và không lưu ảnh gốc lên hệ thống. Ở Bản chính thức, hệ thống chỉ nhận ảnh quét trực tiếp từ camera sau để đảm bảo công bằng thi đua.
-            </p>
+        {submitError && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+            {submitError}
           </div>
-        </aside>
-      </div>
+        )}
+
+        {uploadError && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+            {uploadError}
+          </div>
+        )}
+      </section>
     </div>
-  );
-}
-
-function OutcomeCard({
-  outcome,
-  cooldownLeft,
-  onScanNext,
-  onClose,
-}: {
-  outcome: SubmitOutcome;
-  cooldownLeft: number;
-  onScanNext: () => void;
-  onClose: () => void;
-}) {
-  const f = outcome.features;
-  const primaryHex = f.color_primary_hex ?? f.dominant_color_hex ?? '#94a3b8';
-  const colorText = formatColorSummary(f);
-  const shapeText = f.shape_tags && f.shape_tags.length > 0 ? f.shape_tags.join(' · ') : '';
-  const detailText =
-    f.detail_tags && f.detail_tags.length > 0 ? f.detail_tags.join(' · ') : '';
-  const scoreText =
-    typeof f.confidence_score === 'number' ? `Độ tin cậy ${f.confidence_score}%` : '';
-
-  const compactSummary = [colorText, shapeText, detailText, scoreText]
-    .filter(Boolean)
-    .join(' · ');
-
-  const warnings: string[] = [];
-  if (f.object_verdict === 'plain_plastic_cup') {
-    warnings.push('Từ chối ở bản chính: Nghi ly nhựa trơn');
-  }
-  if (f.screen_suspected) warnings.push('Nghi chụp màn hình');
-  if (outcome.isDuplicateFlag) warnings.push('Nghi trùng với lượt đã gửi trong ca');
-  if (outcome.isOverQuotaFlag) {
-    warnings.push(`Vượt sĩ số (${outcome.sessionTotalAfter}/${outcome.maxStudents})`);
-  }
-
-  return (
-    <section
-      aria-live="polite"
-      className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${
-        outcome.isTest
-          ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/85 dark:bg-amber-950/30'
-          : 'border-emerald-300 dark:border-emerald-900/70 bg-emerald-50/85 dark:bg-emerald-950/30'
-      }`}
-    >
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div className="space-y-1">
-          <div
-            className={`flex items-center gap-2 font-bold text-lg sm:text-xl ${
-              outcome.isTest
-                ? 'text-amber-900 dark:text-amber-300'
-                : 'text-emerald-800 dark:text-emerald-300'
-            }`}
-          >
-            <CheckCircle2 className="w-6 h-6 shrink-0" />
-            <span>
-              {outcome.isTest
-                ? 'Đã ghi nhận thử (không tính điểm chính thức)'
-                : 'Lượt thi đua của bạn đã được gửi'}
-            </span>
-          </div>
-          <p className="text-sm text-slate-700 dark:text-slate-300">
-            Đã xác nhận mang theo ca/bình · Lớp <strong>{outcome.className}</strong> ·{' '}
-            {formatSessionLabel(outcome.session)} ·{' '}
-            <strong>
-              {outcome.status === 'approved' ? 'Đã tự động duyệt' : 'Chờ duyệt'}
-            </strong>
-            {f.capture_source === 'file_upload' ? ' · Ảnh tải thử' : ''}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onScanNext}
-            disabled={cooldownLeft > 0}
-            className={`min-h-[42px] px-4 py-2 rounded-xl text-white text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-              outcome.isTest
-                ? 'bg-amber-600 hover:bg-amber-700'
-                : 'bg-emerald-600 hover:bg-emerald-700'
-            }`}
-          >
-            <Camera className="w-4 h-4" />
-            <span className="tabular-nums">
-              {cooldownLeft > 0 ? `Chờ ${cooldownLeft}s...` : 'Quét lượt tiếp theo'}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
-          >
-            Đóng
-          </button>
-        </div>
-      </div>
-
-      {/* Compact single-line friendly feature summary */}
-      <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 pt-3 border-t border-black/10 dark:border-white/10">
-        <span
-          aria-hidden="true"
-          className="w-3 h-3 rounded-xs border border-black/15 dark:border-white/20 shrink-0"
-          style={{ backgroundColor: primaryHex }}
-        />
-        <span className="truncate">{compactSummary || 'Bình / ca nước hợp lệ'}</span>
-      </div>
-
-      {warnings.length > 0 && (
-        <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs font-medium text-amber-950 dark:text-amber-200 flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{warnings.join(' · ')}</span>
-        </div>
-      )}
-    </section>
   );
 }
