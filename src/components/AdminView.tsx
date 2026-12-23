@@ -112,6 +112,7 @@ export function AdminView() {
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() => loadGradeShiftMap());
   const [gradeShiftUpdatedAt, setGradeShiftUpdatedAt] = useState<string | null>(null);
+  const [gradeShiftVersion, setGradeShiftVersion] = useState<number>(0);
   const [gradeShiftSource, setGradeShiftSource] = useState<
     'app_settings' | 'submissions_fallback' | 'default' | 'demo'
   >(useRemote ? 'default' : 'demo');
@@ -181,6 +182,7 @@ export function AdminView() {
         setGradeShifts(remoteShifts.shifts);
         setGradeShiftSource(remoteShifts.source);
         setGradeShiftUpdatedAt(remoteShifts.updatedAt);
+        setGradeShiftVersion(remoteShifts.configVersion);
         saveGradeShiftMap(remoteShifts.shifts);
       }
     } catch (err) {
@@ -246,6 +248,7 @@ export function AdminView() {
         setGradeShifts(shiftRes.shifts);
         setGradeShiftSource(shiftRes.source);
         setGradeShiftUpdatedAt(shiftRes.updatedAt);
+        setGradeShiftVersion(shiftRes.configVersion);
         saveGradeShiftMap(shiftRes.shifts);
       }
     } catch (err) {
@@ -594,6 +597,9 @@ export function AdminView() {
     try {
       if (!useRemote) {
         saveDemoSettings(payload);
+        setSettings(payload);
+        setSettingsForm(payload);
+        showNotice('ok', 'Đã lưu cài đặt hệ thống (Sandbox).');
       } else if (supabase) {
         const { error } = await supabase
           .from('app_settings')
@@ -608,10 +614,28 @@ export function AdminView() {
           })
           .eq('id', 1);
         if (error) throw new Error('Không thể lưu cài đặt lên Supabase.');
+
+        // Bump shared config_version / updated_at so phones immediately notice schedule/points changes
+        const verRes = await saveRemoteGradeShifts(
+          gradeShifts,
+          classes[0]?.id,
+          gradeShiftVersion
+        );
+        if (verRes.ok) {
+          setGradeShiftSource(verRes.source);
+          setGradeShiftUpdatedAt(verRes.updatedAt);
+          setGradeShiftVersion(verRes.configVersion);
+        }
+
+        setSettings(payload);
+        setSettingsForm(payload);
+        showNotice(
+          'ok',
+          verRes.ok
+            ? `Đã lưu cài đặt lên Supabase (v${String(verRes.configVersion).slice(-6)} · ${formatTimestampVietnam(verRes.updatedAt)}).`
+            : 'Đã lưu cài đặt lên Supabase.'
+        );
       }
-      setSettings(payload);
-      setSettingsForm(payload);
-      showNotice('ok', 'Đã lưu cài đặt hệ thống.');
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : 'Lỗi lưu cài đặt.');
     } finally {
@@ -630,29 +654,37 @@ export function AdminView() {
   };
 
   const persistGradeShifts = async (next: GradeShiftMap, successLabel: string) => {
-    setGradeShifts(next);
-    saveGradeShiftMap(next);
-
     if (!useRemote) {
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      setGradeShifts(next);
+      saveGradeShiftMap(next);
       setGradeShiftSource('demo');
       setGradeShiftUpdatedAt(nowIso);
+      setGradeShiftVersion(nowMs);
       showNotice('ok', `${successLabel} (đã lưu ở chế độ thử nghiệm).`);
       return;
     }
 
+    // Write to Supabase FIRST so Admin never shows an unsynced local-only shift as saved
     setSavingGradeShift(true);
     try {
-      const res = await saveRemoteGradeShifts(next, classes[0]?.id);
+      const res = await saveRemoteGradeShifts(next, classes[0]?.id, gradeShiftVersion);
       if (!res.ok) {
-        showNotice('err', res.error ?? 'Không thể lưu phân ca lên Supabase.');
+        showNotice(
+          'err',
+          `Chưa lưu được lên Supabase (${res.error ?? 'lỗi kết nối'}) — điện thoại vẫn đang dùng ca cũ.`
+        );
         return;
       }
+      setGradeShifts(next);
+      saveGradeShiftMap(next);
       setGradeShiftSource(res.source);
       setGradeShiftUpdatedAt(res.updatedAt);
+      setGradeShiftVersion(res.configVersion);
       showNotice(
         'ok',
-        `${successLabel} · Đã lưu lên Supabase lúc ${formatTimestampVietnam(res.updatedAt)}.`
+        `${successLabel} · Đã lưu lên Supabase (v${String(res.configVersion).slice(-6)} · ${formatTimestampVietnam(res.updatedAt)}).`
       );
     } finally {
       setSavingGradeShift(false);
@@ -1174,8 +1206,9 @@ export function AdminView() {
                   {gradeShiftUpdatedAt && (
                     <span className="tabular-nums">
                       {' '}· Cập nhật gần nhất: {formatTimestampVietnam(gradeShiftUpdatedAt)}
+                      {gradeShiftVersion > 0 ? ` · v${String(gradeShiftVersion).slice(-6)}` : ''}
                       {useRemote && gradeShiftSource === 'submissions_fallback'
-                        ? ' (đồng bộ qua bảng chung)'
+                        ? ' (bảng chung)'
                         : ''}
                     </span>
                   )}

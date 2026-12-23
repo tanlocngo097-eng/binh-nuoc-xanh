@@ -14,9 +14,14 @@ export function Header({ activeRoute, onNavigate }: HeaderProps) {
         <button
           type="button"
           onClick={() => onNavigate('student')}
-          className="text-base sm:text-lg font-bold tracking-tight text-sky-900 hover:text-sky-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-sky-900 hover:text-sky-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          Bình Nước Xanh
+          <img
+            src="./favicon.png?v=1"
+            alt=""
+            className="w-7 h-7 object-contain shrink-0"
+          />
+          <span>Bình Nước Xanh</span>
         </button>
 
         {activeRoute === 'admin' && (

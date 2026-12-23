@@ -130,6 +130,21 @@ export const supabaseKeyPreview = (() => {
   return `${rawAnonKey.slice(0, 10)}…${rawAnonKey.slice(-6)}`;
 })();
 
+const noStoreFetch: typeof fetch = (input, init) => {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Cache-Control')) {
+    headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+  }
+  if (!headers.has('Pragma')) {
+    headers.set('Pragma', 'no-cache');
+  }
+  return fetch(input, {
+    ...init,
+    cache: 'no-store',
+    headers,
+  });
+};
+
 export const supabase: SupabaseClient | null =
   isSupabaseConfigured && urlInfo.normalizedUrl
     ? createClient(urlInfo.normalizedUrl, rawAnonKey, {
@@ -139,6 +154,9 @@ export const supabase: SupabaseClient | null =
         auth: {
           persistSession: false,
           autoRefreshToken: false,
+        },
+        global: {
+          fetch: noStoreFetch,
         },
       })
     : null;
@@ -286,8 +304,24 @@ export const GRADE_SHIFT_CONFIG_MARKER = 'config-grade-shifts-v1';
 export interface RemoteGradeShiftResult {
   shifts: Record<string, 'morning' | 'afternoon'>;
   updatedAt: string | null;
+  configVersion: number;
   source: 'app_settings' | 'submissions_fallback' | 'default';
   error: string | null;
+}
+
+function parseConfigVersion(rawVersion: unknown, updatedAt: string | null): number {
+  if (typeof rawVersion === 'number' && Number.isFinite(rawVersion) && rawVersion > 0) {
+    return Math.floor(rawVersion);
+  }
+  if (typeof rawVersion === 'string') {
+    const asNum = Number(rawVersion);
+    if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum);
+  }
+  if (updatedAt) {
+    const ts = Date.parse(updatedAt);
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
 }
 
 function sanitizeShiftMap(raw: unknown): Record<string, 'morning' | 'afternoon'> {
@@ -315,15 +349,15 @@ function isMissingColumnError(err: PostgrestErrorLike | null | undefined): boole
     code === '42703' ||
     code === 'PGRST204' ||
     msg.includes('grade_shifts') ||
-    msg.includes('column')
+    msg.includes('does not exist')
   );
 }
 
 /**
- * Tải cấu hình phân ca sáng/chiều theo khối lớp trực tiếp từ Supabase (không bị khóa cứng localStorage).
+ * Tải cấu hình phân ca sáng/chiều theo khối lớp trực tiếp từ Supabase (`cache: 'no-store'`).
+ * Trả kèm `configVersion` & `updatedAt` để điện thoại phát hiện bản mới hơn ngay lập tức.
  * Ưu tiên cột `app_settings.grade_shifts`; nếu database chưa thêm cột này, tự fallback sang bản ghi
- * đánh dấu ẩn (`status='rejected'`, `algorithm='config-grade-shifts-v1'`) trong bảng `submissions`
- * để đồng bộ ngay giữa máy tính và điện thoại mà không cần chạy thêm SQL.
+ * đánh dấu ẩn (`status='rejected'`, `algorithm='config-grade-shifts-v1'`) trong bảng `submissions`.
  */
 export async function fetchRemoteGradeShifts(
   fallbackDefaults: Record<string, 'morning' | 'afternoon'>
@@ -332,6 +366,7 @@ export async function fetchRemoteGradeShifts(
     return {
       shifts: { ...fallbackDefaults },
       updatedAt: null,
+      configVersion: 0,
       source: 'default',
       error: 'Chưa cấu hình Supabase.',
     };
@@ -351,22 +386,30 @@ export async function fetchRemoteGradeShifts(
     const raw = row?.grade_shifts;
     if (raw && typeof raw === 'object') {
       const parsed = sanitizeShiftMap(raw);
-      const updatedAt =
-        typeof (raw as { updated_at?: unknown }).updated_at === 'string'
-          ? String((raw as { updated_at: string }).updated_at)
-          : null;
+      const meta = raw as { updated_at?: unknown; config_version?: unknown };
+      const updatedAt = typeof meta.updated_at === 'string' ? meta.updated_at : null;
+      const configVersion = parseConfigVersion(meta.config_version, updatedAt);
       if (Object.keys(parsed).length > 0) {
         return {
           shifts: { ...fallbackDefaults, ...parsed },
           updatedAt,
+          configVersion,
           source: 'app_settings',
           error: null,
         };
       }
+      return {
+        shifts: { ...fallbackDefaults },
+        updatedAt,
+        configVersion,
+        source: 'app_settings',
+        error: null,
+      };
     }
     return {
       shifts: { ...fallbackDefaults },
       updatedAt: null,
+      configVersion: 0,
       source: 'app_settings',
       error: null,
     };
@@ -376,6 +419,7 @@ export async function fetchRemoteGradeShifts(
     return {
       shifts: { ...fallbackDefaults },
       updatedAt: null,
+      configVersion: 0,
       source: 'default',
       error: formatSupabaseError(settingsRes.error, 'app_settings'),
     };
@@ -394,6 +438,7 @@ export async function fetchRemoteGradeShifts(
     return {
       shifts: { ...fallbackDefaults },
       updatedAt: null,
+      configVersion: 0,
       source: 'default',
       error: formatSupabaseError(fallbackRes.error, 'submissions'),
     };
@@ -403,51 +448,76 @@ export async function fetchRemoteGradeShifts(
     ? (fallbackRes.data[0] as { features?: unknown; created_at?: string })
     : null;
   if (markerRow?.features && typeof markerRow.features === 'object') {
-    const feat = markerRow.features as { shifts?: unknown; updated_at?: unknown };
+    const feat = markerRow.features as {
+      shifts?: unknown;
+      updated_at?: unknown;
+      config_version?: unknown;
+    };
     const parsed = sanitizeShiftMap(feat.shifts);
     const updatedAt =
       typeof feat.updated_at === 'string' ? feat.updated_at : markerRow.created_at ?? null;
+    const configVersion = parseConfigVersion(feat.config_version, updatedAt);
     if (Object.keys(parsed).length > 0) {
       return {
         shifts: { ...fallbackDefaults, ...parsed },
         updatedAt,
+        configVersion,
         source: 'submissions_fallback',
         error: null,
       };
     }
+    return {
+      shifts: { ...fallbackDefaults },
+      updatedAt,
+      configVersion,
+      source: 'submissions_fallback',
+      error: null,
+    };
   }
 
   return {
     shifts: { ...fallbackDefaults },
     updatedAt: null,
+    configVersion: 0,
     source: 'submissions_fallback',
     error: null,
   };
 }
 
 /**
- * Lưu cấu hình phân ca từng khối lên Supabase để điện thoại và máy tính khác đồng bộ ngay lập tức.
+ * Lưu cấu hình phân ca từng khối kèm `updated_at` và `config_version` tăng dần lên Supabase
+ * để điện thoại và máy tính khác phát hiện & áp dụng ngay bản mới nhất.
  */
 export async function saveRemoteGradeShifts(
   shifts: Record<string, 'morning' | 'afternoon'>,
-  preferredClassId?: string
+  preferredClassId?: string,
+  previousVersion = 0
 ): Promise<{
   ok: boolean;
   updatedAt: string;
+  configVersion: number;
   source: 'app_settings' | 'submissions_fallback';
   error: string | null;
 }> {
-  const updatedAt = new Date().toISOString();
+  const nowMs = Date.now();
+  const updatedAt = new Date(nowMs).toISOString();
+  const configVersion = Math.max(nowMs, Math.floor(previousVersion || 0) + 1);
+
   if (!supabase) {
     return {
       ok: false,
       updatedAt,
+      configVersion,
       source: 'app_settings',
       error: 'Chưa cấu hình Supabase.',
     };
   }
 
-  const payload = { shifts, updated_at: updatedAt };
+  const payload = {
+    shifts,
+    updated_at: updatedAt,
+    config_version: configVersion,
+  };
 
   // 1) Try updating dedicated app_settings.grade_shifts column first
   const updateRes = await supabase
@@ -456,13 +526,14 @@ export async function saveRemoteGradeShifts(
     .eq('id', 1);
 
   if (!updateRes.error) {
-    return { ok: true, updatedAt, source: 'app_settings', error: null };
+    return { ok: true, updatedAt, configVersion, source: 'app_settings', error: null };
   }
 
   if (!isMissingColumnError(updateRes.error)) {
     return {
       ok: false,
       updatedAt,
+      configVersion,
       source: 'app_settings',
       error: formatSupabaseError(updateRes.error, 'app_settings'),
     };
@@ -482,6 +553,7 @@ export async function saveRemoteGradeShifts(
     return {
       ok: false,
       updatedAt,
+      configVersion,
       source: 'submissions_fallback',
       error: 'Hãy thêm ít nhất 1 lớp học trước khi lưu phân ca lên Supabase.',
     };
@@ -509,6 +581,7 @@ export async function saveRemoteGradeShifts(
       algorithm: GRADE_SHIFT_CONFIG_MARKER,
       shifts,
       updated_at: updatedAt,
+      config_version: configVersion,
       updated_by: 'admin-web',
     },
   });
@@ -517,6 +590,7 @@ export async function saveRemoteGradeShifts(
     return {
       ok: false,
       updatedAt,
+      configVersion,
       source: 'submissions_fallback',
       error: formatSupabaseError(insertRes.error, 'submissions'),
     };
@@ -526,5 +600,5 @@ export async function saveRemoteGradeShifts(
     await supabase.from('submissions').delete().in('id', oldIds);
   }
 
-  return { ok: true, updatedAt, source: 'submissions_fallback', error: null };
+  return { ok: true, updatedAt, configVersion, source: 'submissions_fallback', error: null };
 }

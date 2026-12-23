@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
   points_per_cup integer NOT NULL DEFAULT 1 CHECK (points_per_cup >= 1),
   dup_threshold integer NOT NULL DEFAULT 10 CHECK (dup_threshold BETWEEN 0 AND 64),
   admin_pin text NOT NULL DEFAULT '1234',
-  grade_shifts jsonb
+  grade_shifts jsonb,
+  config_version bigint NOT NULL DEFAULT 1,
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- 2. Bảng danh sách lớp

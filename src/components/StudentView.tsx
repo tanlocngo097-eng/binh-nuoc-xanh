@@ -124,6 +124,119 @@ interface RejectedOutcome {
   lightingWarning?: string | null;
 }
 
+interface OutcomeMetricsBlockProps {
+  tone: 'approved' | 'rejected';
+  showDebug: boolean;
+  shot1Confidence?: number;
+  shot2Confidence?: number;
+  scores?: { binh_ca_nhan: number; khong_hop_le: number };
+  margin?: number;
+  detectedColor?: DominantColorInfo;
+  durationMs?: number;
+}
+
+function OutcomeMetricsBlock({
+  tone,
+  showDebug,
+  shot1Confidence,
+  shot2Confidence,
+  scores,
+  margin,
+  detectedColor,
+  durationMs,
+}: OutcomeMetricsBlockProps) {
+  const hasShots =
+    typeof shot1Confidence === 'number' && typeof shot2Confidence === 'number';
+  const hasScores = Boolean(scores);
+  const hasColor = showDebug && Boolean(detectedColor);
+  const hasPerf = showDebug && typeof durationMs === 'number';
+
+  if (!hasShots && !hasScores && !hasColor && !hasPerf) {
+    return null;
+  }
+
+  const surfaceClass =
+    tone === 'approved'
+      ? 'border-sky-200/80 bg-white/75 text-sky-950'
+      : 'border-rose-200/80 bg-white/75 text-rose-950';
+  const labelClass = tone === 'approved' ? 'text-sky-700/85' : 'text-rose-700/85';
+  const dotClass = tone === 'approved' ? 'text-sky-300' : 'text-rose-300';
+
+  const rowClass =
+    'whitespace-nowrap tabular-nums text-[clamp(11px,3vw,13px)] leading-snug';
+
+  return (
+    <div
+      className={`overflow-x-auto rounded-lg border px-3 py-2.5 space-y-1.5 ${surfaceClass}`}
+    >
+      {hasShots && (
+        <div className={rowClass}>
+          <span className={labelClass}>Ảnh 1:</span>{' '}
+          <span className="font-medium">{Math.round(shot1Confidence * 100)}%</span>
+          <span className={`mx-1.5 ${dotClass}`} aria-hidden="true">
+            ·
+          </span>
+          <span className={labelClass}>Ảnh 2:</span>{' '}
+          <span className="font-medium">{Math.round(shot2Confidence * 100)}%</span>
+        </div>
+      )}
+
+      {scores && (
+        <div className={rowClass}>
+          <span className={labelClass}>Bình cá nhân:</span>{' '}
+          <span className="font-medium">{Math.round(scores.binh_ca_nhan * 100)}%</span>
+          <span className={`mx-1.5 ${dotClass}`} aria-hidden="true">
+            ·
+          </span>
+          <span className={labelClass}>Không hợp lệ:</span>{' '}
+          <span className="font-medium">{Math.round(scores.khong_hop_le * 100)}%</span>
+          {typeof margin === 'number' && (
+            <>
+              <span className={`mx-1.5 ${dotClass}`} aria-hidden="true">
+                ·
+              </span>
+              <span className={labelClass}>Chênh lệch:</span>{' '}
+              <span className="font-medium">{Math.round(margin * 100)}%</span>
+            </>
+          )}
+        </div>
+      )}
+
+      {hasColor && detectedColor && (
+        <>
+          <div className={rowClass}>
+            <span className={labelClass}>Màu dự đoán:</span>{' '}
+            <span className="font-semibold">{detectedColor.name}</span>{' '}
+            <span className={labelClass}>
+              ({Math.round(detectedColor.confidence * 100)}%)
+            </span>
+          </div>
+          <div className={rowClass}>
+            <span className={labelClass}>LAB:</span>{' '}
+            <span className="font-medium">
+              ({detectedColor.lab.L}, {detectedColor.lab.a}, {detectedColor.lab.b})
+            </span>
+          </div>
+          <div className={rowClass}>
+            <span className={labelClass}>HSV:</span>{' '}
+            <span className="font-medium">
+              ({detectedColor.hsv.h}°, {Math.round(detectedColor.hsv.s * 100)}%,{' '}
+              {Math.round(detectedColor.hsv.v * 100)}%)
+            </span>
+          </div>
+        </>
+      )}
+
+      {hasPerf && typeof durationMs === 'number' && (
+        <div className={rowClass}>
+          <span className={labelClass}>Hiệu năng:</span>{' '}
+          <span className="font-medium">{durationMs}ms</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface StudentViewProps {
   mode: AppMode;
 }
@@ -133,8 +246,16 @@ export function StudentView({ mode }: StudentViewProps) {
   const useRemote = !isTest && isSupabaseConfigured && Boolean(supabase);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
-  const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() => loadGradeShiftMap());
+  const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() =>
+    useRemote ? getDefaultGradeShiftMap() : loadGradeShiftMap()
+  );
   const [shiftSyncedAt, setShiftSyncedAt] = useState<string | null>(null);
+  const [configVersion, setConfigVersion] = useState<number>(0);
+  const configVersionRef = useRef<number>(0);
+  const hasLoadedInitialConfigRef = useRef<boolean>(false);
+  const configToastTimerRef = useRef<number | null>(null);
+  const [configUpdateNotice, setConfigUpdateNotice] = useState<string | null>(null);
+  const [usingOfflineCache, setUsingOfflineCache] = useState<boolean>(false);
   const [shiftSyncSource, setShiftSyncSource] = useState<
     'app_settings' | 'submissions_fallback' | 'default' | 'demo'
   >(useRemote ? 'default' : 'demo');
@@ -201,8 +322,10 @@ export function StudentView({ mode }: StudentViewProps) {
     return () => window.clearInterval(id);
   }, []);
 
-  // Keep grade shift preferences synced when Admin updates them
+  // Keep grade shift preferences synced via localStorage ONLY in Sandbox (demo) mode;
+  // Live mode strictly trusts Supabase as the single source of truth.
   useEffect(() => {
+    if (useRemote) return;
     const sync = () => setGradeShifts(loadGradeShiftMap());
     const onStorage = (e: StorageEvent) => {
       if (e.key === GRADE_SHIFTS_STORAGE_KEY) sync();
@@ -212,6 +335,14 @@ export function StudentView({ mode }: StudentViewProps) {
     return () => {
       window.removeEventListener('eco-grade-shifts-updated', sync);
       window.removeEventListener('storage', onStorage);
+    };
+  }, [useRemote]);
+
+  useEffect(() => {
+    return () => {
+      if (configToastTimerRef.current !== null) {
+        window.clearTimeout(configToastTimerRef.current);
+      }
     };
   }, []);
 
@@ -301,11 +432,36 @@ export function StudentView({ mode }: StudentViewProps) {
         }
 
         if (!gradeShiftRes.error) {
+          const prevVersion = configVersionRef.current;
+          const nextVersion = gradeShiftRes.configVersion;
+          const isNewerRemoteVersion =
+            hasLoadedInitialConfigRef.current && nextVersion > 0 && nextVersion > prevVersion;
+
           setGradeShifts(gradeShiftRes.shifts);
           setShiftSyncSource(gradeShiftRes.source);
           setShiftSyncedAt(gradeShiftRes.updatedAt ?? new Date().toISOString());
-          // Mirror latest Supabase config into localStorage ONLY as offline cache
+          setConfigVersion(nextVersion);
+          configVersionRef.current = nextVersion;
+          setUsingOfflineCache(Boolean(settingsRes.error));
+          hasLoadedInitialConfigRef.current = true;
+
+          // Mirror latest Supabase config into localStorage ONLY as offline fallback cache
           saveGradeShiftMap(gradeShiftRes.shifts);
+
+          if (isNewerRemoteVersion) {
+            setConfigUpdateNotice('Đã cập nhật ca học mới từ hệ thống');
+            if (configToastTimerRef.current !== null) {
+              window.clearTimeout(configToastTimerRef.current);
+            }
+            configToastTimerRef.current = window.setTimeout(() => {
+              setConfigUpdateNotice(null);
+            }, 6000);
+          }
+        } else {
+          // True offline / network failure: explicitly fall back to localStorage and inform user clearly
+          setGradeShifts(loadGradeShiftMap());
+          setUsingOfflineCache(true);
+          hasLoadedInitialConfigRef.current = true;
         }
 
         if (classesRes.error) {
@@ -319,6 +475,10 @@ export function StudentView({ mode }: StudentViewProps) {
           return rows[0]?.id ?? '';
         });
       } catch (err) {
+        if (useRemote) {
+          setGradeShifts(loadGradeShiftMap());
+          setUsingOfflineCache(true);
+        }
         if (!silent) {
           setInitError(
             err instanceof Error ? err.message : 'Không thể tải dữ liệu lớp học.'
@@ -382,7 +542,16 @@ export function StudentView({ mode }: StudentViewProps) {
     const onFocus = () => {
       void syncRemoteConfig({ silent: true });
     };
+    // Handle mobile bfcache restore (iOS Safari / Chrome Android)
+    const onPageShow = () => {
+      void syncRemoteConfig({ silent: true });
+    };
+    const onOnline = () => {
+      void syncRemoteConfig({ silent: true });
+    };
     window.addEventListener('focus', onFocus);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
 
     // Fallback poll every 25s in case Realtime isn't enabled on Supabase Dashboard
@@ -392,6 +561,8 @@ export function StudentView({ mode }: StudentViewProps) {
 
     return () => {
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(pollId);
       void client.removeChannel(channel);
@@ -1220,6 +1391,35 @@ export function StudentView({ mode }: StudentViewProps) {
         </div>
       )}
 
+      {configUpdateNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-900 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+          <span>{configUpdateNotice}</span>
+        </div>
+      )}
+
+      {usingOfflineCache && useRemote && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900 flex items-center justify-between gap-2"
+        >
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>Đang dùng cấu hình lưu tạm (chưa đồng bộ mạng)</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void syncRemoteConfig({ silent: false })}
+            className="min-h-[30px] px-2.5 rounded-lg border border-amber-300 bg-white text-xs font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
+          >
+            Thử đồng bộ lại
+          </button>
+        </div>
+      )}
+
       {initError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
           {initError}
@@ -1295,11 +1495,16 @@ export function StudentView({ mode }: StudentViewProps) {
                 );
               })}
             </div>
-            <div className="flex items-center gap-2 text-slate-500 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 text-slate-500 shrink-0">
               {shiftSyncedAt && (
                 <span className="tabular-nums whitespace-nowrap">
-                  {shiftSyncSource === 'demo' ? 'Sandbox' : 'Đồng bộ'}{' '}
+                  {shiftSyncSource === 'demo'
+                    ? 'Sandbox'
+                    : usingOfflineCache
+                    ? 'Lưu tạm'
+                    : 'Đồng bộ'}{' '}
                   {formatTimestampVietnam(shiftSyncedAt)}
+                  {configVersion > 0 ? ` · v${String(configVersion).slice(-6)}` : ''}
                 </span>
               )}
               <button
@@ -1402,21 +1607,6 @@ export function StudentView({ mode }: StudentViewProps) {
                       )}
                   </div>
                 )}
-                {isTest && approvedOutcome.detectedColor && (
-                  <p className="text-xs text-sky-900/90 tabular-nums pt-0.5">
-                    Màu dự đoán (Sandbox):{' '}
-                    <span className="font-semibold">{approvedOutcome.detectedColor.name}</span>{' '}
-                    ({Math.round(approvedOutcome.detectedColor.confidence * 100)}%) · LAB(
-                    {approvedOutcome.detectedColor.lab.L}, {approvedOutcome.detectedColor.lab.a},{' '}
-                    {approvedOutcome.detectedColor.lab.b}) · HSV(
-                    {approvedOutcome.detectedColor.hsv.h}°,{' '}
-                    {Math.round(approvedOutcome.detectedColor.hsv.s * 100)}%,{' '}
-                    {Math.round(approvedOutcome.detectedColor.hsv.v * 100)}%)
-                    {typeof approvedOutcome.durationMs === 'number'
-                      ? ` · ${approvedOutcome.durationMs}ms`
-                      : ''}
-                  </p>
-                )}
                 {approvedOutcome.duplicateFlagged && (
                   <p className="text-xs font-medium text-amber-800">
                     Gắn cờ kiểm tra: tương đồng màu 3 vùng{' '}
@@ -1432,20 +1622,23 @@ export function StudentView({ mode }: StudentViewProps) {
               </div>
             </div>
 
-            <div className="pt-3 border-t border-sky-200/70 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-              <span className="tabular-nums">
-                {typeof approvedOutcome.shot1Confidence === 'number' &&
-                typeof approvedOutcome.shot2Confidence === 'number'
-                  ? `Ảnh 1: ${Math.round(approvedOutcome.shot1Confidence * 100)}% · Ảnh 2: ${Math.round(approvedOutcome.shot2Confidence * 100)}% · `
-                  : ''}
-                Bình cá nhân: {Math.round(approvedOutcome.scores.binh_ca_nhan * 100)}% · Chênh lệch:{' '}
-                {Math.round(approvedOutcome.margin * 100)}%
-              </span>
+            <OutcomeMetricsBlock
+              tone="approved"
+              showDebug={isTest}
+              shot1Confidence={approvedOutcome.shot1Confidence}
+              shot2Confidence={approvedOutcome.shot2Confidence}
+              scores={approvedOutcome.scores}
+              margin={approvedOutcome.margin}
+              detectedColor={approvedOutcome.detectedColor}
+              durationMs={approvedOutcome.durationMs}
+            />
+
+            <div className="pt-3 border-t border-sky-200/70 flex justify-end">
               <button
                 type="button"
                 onClick={handleScanAgain}
                 disabled={cooldownSec > 0}
-                className="min-h-[40px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
+                className="min-h-[42px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>{cooldownSec > 0 ? `Chờ ${cooldownSec}s...` : 'Chụp lượt tiếp theo'}</span>
@@ -1466,36 +1659,21 @@ export function StudentView({ mode }: StudentViewProps) {
                 <p className="text-sm text-rose-900/90">
                   {rejectedOutcome.reason}
                 </p>
-                {rejectedOutcome.scores && (
-                  <p className="text-xs text-rose-800/80 tabular-nums pt-0.5">
-                    {typeof rejectedOutcome.shot1Confidence === 'number' &&
-                    typeof rejectedOutcome.shot2Confidence === 'number'
-                      ? `Ảnh 1: ${Math.round(rejectedOutcome.shot1Confidence * 100)}% · Ảnh 2: ${Math.round(rejectedOutcome.shot2Confidence * 100)}% · `
-                      : ''}
-                    Bình cá nhân: {Math.round(rejectedOutcome.scores.binh_ca_nhan * 100)}% · Không hợp lệ:{' '}
-                    {Math.round(rejectedOutcome.scores.khong_hop_le * 100)}%
-                    {typeof rejectedOutcome.margin === 'number' &&
-                      ` · Chênh lệch: ${Math.round(rejectedOutcome.margin * 100)}%`}
-                  </p>
-                )}
-                {isTest && rejectedOutcome.detectedColor && (
-                  <p className="text-xs text-rose-900/85 tabular-nums pt-0.5">
-                    Màu dự đoán (Sandbox):{' '}
-                    <span className="font-semibold">{rejectedOutcome.detectedColor.name}</span>{' '}
-                    ({Math.round(rejectedOutcome.detectedColor.confidence * 100)}%) · LAB(
-                    {rejectedOutcome.detectedColor.lab.L}, {rejectedOutcome.detectedColor.lab.a},{' '}
-                    {rejectedOutcome.detectedColor.lab.b}) · HSV(
-                    {rejectedOutcome.detectedColor.hsv.h}°,{' '}
-                    {Math.round(rejectedOutcome.detectedColor.hsv.s * 100)}%,{' '}
-                    {Math.round(rejectedOutcome.detectedColor.hsv.v * 100)}%)
-                    {typeof rejectedOutcome.durationMs === 'number'
-                      ? ` · ${rejectedOutcome.durationMs}ms`
-                      : ''}
-                  </p>
-                )}
               </div>
             </div>
-            <div className="flex justify-end">
+
+            <OutcomeMetricsBlock
+              tone="rejected"
+              showDebug={isTest}
+              shot1Confidence={rejectedOutcome.shot1Confidence}
+              shot2Confidence={rejectedOutcome.shot2Confidence}
+              scores={rejectedOutcome.scores}
+              margin={rejectedOutcome.margin}
+              detectedColor={rejectedOutcome.detectedColor}
+              durationMs={rejectedOutcome.durationMs}
+            />
+
+            <div className="pt-3 border-t border-rose-200/70 flex justify-end">
               <button
                 type="button"
                 onClick={handleScanAgain}
