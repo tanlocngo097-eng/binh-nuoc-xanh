@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   Loader2,
   RefreshCw,
   RotateCw,
@@ -283,6 +284,7 @@ export function StudentView({ mode }: StudentViewProps) {
   const browserEnv = useMemo(() => detectBrowserEnv(), []);
 
   // Camera state
+  const cameraViewportRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -290,6 +292,7 @@ export function StudentView({ mode }: StudentViewProps) {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraFallbackActive, setCameraFallbackActive] = useState(false);
   const [zaloCameraWarning, setZaloCameraWarning] = useState(false);
+  const [zaloOpenHint, setZaloOpenHint] = useState<string | null>(null);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -739,6 +742,64 @@ export function StudentView({ mode }: StudentViewProps) {
     }
   }, []);
 
+  const handleOpenInExternalBrowser = useCallback(async () => {
+    const targetUrl = APP_CONFIG.OFFICIAL_SHARE_URL;
+    // Always copy first so even if Zalo blocks external intent, the link is ready to paste
+    const copied = await copyTextToClipboard(targetUrl);
+    if (copied) {
+      setCopiedShareLink(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedShareLink(false);
+      }, 2500);
+    }
+
+    if (browserEnv.isAndroid) {
+      setZaloOpenHint(
+        'Đang yêu cầu mở bằng Chrome. Nếu Zalo không tự chuyển, hãy bấm dấu ⋮ góc trên → Mở bằng trình duyệt hoặc dán link đã sao chép.'
+      );
+      try {
+        const cleanUrl = targetUrl.replace(/^https?:\/\//, '');
+        window.location.href = `intent://${cleanUrl}#Intent;scheme=https;package=com.android.chrome;end`;
+      } catch {
+        // Fallback copy hint already shown above
+      }
+      return;
+    }
+
+    setZaloOpenHint(
+      `Đã sao chép link! Trên Zalo ${browserEnv.isIOS ? 'iOS' : ''}, hãy bấm dấu ⋮ góc trên → Mở bằng ${browserEnv.recommendedBrowser} hoặc dán link vào ${browserEnv.recommendedBrowser}.`
+    );
+  }, [browserEnv]);
+
+  // Prevent accidental pinch-zoom / gesture-zoom on camera viewport in Zalo WKWebView & mobile Safari
+  useEffect(() => {
+    if (!cameraOpen) return;
+    const el = cameraViewportRef.current;
+    if (!el) return;
+
+    const blockPinch = (e: TouchEvent) => {
+      if (e.touches.length > 1) {
+        e.preventDefault();
+      }
+    };
+    const blockGesture = (e: Event) => {
+      e.preventDefault();
+    };
+
+    el.addEventListener('touchmove', blockPinch, { passive: false });
+    el.addEventListener('gesturestart', blockGesture, { passive: false } as AddEventListenerOptions);
+    el.addEventListener('gesturechange', blockGesture, { passive: false } as AddEventListenerOptions);
+    return () => {
+      el.removeEventListener('touchmove', blockPinch);
+      el.removeEventListener('gesturestart', blockGesture as EventListener);
+      el.removeEventListener('gesturechange', blockGesture as EventListener);
+    };
+  }, [cameraOpen]);
+
   const openCamera = useCallback(async () => {
     setCameraError(null);
     setSubmitError(null);
@@ -775,16 +836,8 @@ export function StudentView({ mode }: StudentViewProps) {
     setCameraOpen(true);
     setCameraReady(false);
 
-    // Progressive constraints so Zalo/Android WebView never fails on strict ideal dimensions
+    // Primary constraint uses clean facingMode ideal (no forced dimensions that cause Zalo WebView zoom/mode bugs)
     const attempts: MediaStreamConstraints[] = [
-      {
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 960 },
-          height: { ideal: 1280 },
-        },
-        audio: false,
-      },
       {
         video: { facingMode: { ideal: 'environment' } },
         audio: false,
@@ -1425,7 +1478,7 @@ export function StudentView({ mode }: StudentViewProps) {
     setUploadError(null);
     setSubmitError(null);
     input.removeAttribute('capture');
-    input.setAttribute('accept', 'image/*');
+    input.setAttribute('accept', 'image/jpeg,image/png,image/webp');
     input.value = '';
     input.click();
   }, [selectedClass, modelStatus, processing, fallbackBusy]);
@@ -1453,13 +1506,11 @@ export function StudentView({ mode }: StudentViewProps) {
     const media = inspectPickedMediaFile(file);
     if (media.isVideo) {
       setZaloCameraWarning(true);
-      setUploadError(
-        'Zalo vừa mở chế độ quay video thay vì chụp ảnh. Vui lòng chuyển sang tab Chụp ảnh (Photo) rồi chụp lại, hoặc mở bằng Chrome/Safari.'
-      );
+      setUploadError('Vui lòng chụp ảnh tĩnh, không chọn video.');
       return;
     }
     if (!media.ok) {
-      setUploadError('Định dạng ảnh chưa hợp lệ. Hãy chọn ảnh JPG, PNG, WebP hoặc HEIC.');
+      setUploadError('Vui lòng chọn ảnh tĩnh định dạng JPG, PNG hoặc WebP.');
       return;
     }
 
@@ -1534,13 +1585,11 @@ export function StudentView({ mode }: StudentViewProps) {
     const media = inspectPickedMediaFile(file);
     if (media.isVideo) {
       setZaloCameraWarning(true);
-      setUploadError(
-        'Tệp vừa chọn là video. Vui lòng chuyển sang tab Chụp ảnh (Photo) và chọn ảnh tĩnh.'
-      );
+      setUploadError('Vui lòng chụp ảnh tĩnh, không chọn video.');
       return;
     }
     if (!media.ok) {
-      setUploadError('Vui lòng chọn tệp hình ảnh hợp lệ (JPG, PNG, WebP, HEIC).');
+      setUploadError('Vui lòng chọn ảnh tĩnh định dạng JPG, PNG hoặc WebP.');
       return;
     }
 
@@ -1965,13 +2014,16 @@ export function StudentView({ mode }: StudentViewProps) {
         {/* Active Camera: Exact 65% Center Crop Guide -> Discrete Capture -> AI */}
         {cameraOpen && !approvedOutcome && !rejectedOutcome && (
           <div className="space-y-3">
-            <div className="relative w-full aspect-[3/4] max-h-[460px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-300">
+            <div
+              ref={cameraViewportRef}
+              className="relative w-full aspect-[3/4] max-h-[460px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-300 touch-manipulation select-none overscroll-none"
+            >
               <video
                 ref={videoRef}
                 playsInline
                 muted
                 autoPlay
-                className="w-full h-full object-cover"
+                className="w-full h-full object-cover touch-manipulation select-none pointer-events-none"
               />
 
               {/* Center Crop Guide Frame (matches exact crop region sent to AI) */}
@@ -2144,11 +2196,11 @@ export function StudentView({ mode }: StudentViewProps) {
           </div>
         )}
 
-        {/* Hidden safe still-photo fallback input (NO capture attribute -> never forces camcorder) */}
+        {/* Hidden safe still-photo fallback input (strict image MIME list, NO capture attribute) */}
         <input
           ref={fallbackFileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/jpeg,image/png,image/webp"
           onChange={handleFallbackFileChange}
           className="hidden"
         />
@@ -2225,7 +2277,7 @@ export function StudentView({ mode }: StudentViewProps) {
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={handleFileChange}
                       className="hidden"
                     />
@@ -2274,14 +2326,7 @@ export function StudentView({ mode }: StudentViewProps) {
 
               {cameraFallbackActive && (
                 <p className="text-[11px] text-slate-500">
-                  Khi cửa sổ camera/tệp mở ra, hãy giữ ở tab <strong>Chụp ảnh (Photo)</strong> — không chọn quay video.
-                </p>
-              )}
-
-              {browserEnv.isZalo && !cameraFallbackActive && !zaloCameraWarning && !cameraError && (
-                <p className="text-[11px] text-slate-500">
-                  Đang mở trong Zalo: nếu camera lỗi quyền hoặc tự chuyển sang quay phim, hãy bấm{' '}
-                  <strong>⋮ → Mở bằng {browserEnv.recommendedBrowser}</strong>.
+                  Khi chọn ảnh dự phòng, chỉ hỗ trợ ảnh tĩnh <strong>JPG, PNG, WebP</strong> — không chọn quay video.
                 </p>
               )}
 
@@ -2294,45 +2339,65 @@ export function StudentView({ mode }: StudentViewProps) {
           </div>
         )}
 
-        {/* Zalo In-App Browser Guidance Banner (auto-shown when camera fails / denied / video mode detected) */}
-        {browserEnv.isZalo && (cameraFallbackActive || zaloCameraWarning || Boolean(cameraError)) && (
+        {/* Zalo In-App Browser Controls: ALWAYS shown when opened inside Zalo */}
+        {browserEnv.isZalo && (
           <div
             role="status"
-            className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-950 space-y-2.5"
+            className={`rounded-xl border px-4 py-3 text-sm space-y-2.5 ${
+              cameraFallbackActive || zaloCameraWarning || Boolean(cameraError)
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-sky-200 bg-sky-50 text-sky-950'
+            }`}
           >
             <div className="flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 shrink-0 text-sky-600 mt-0.5" />
+              <AlertCircle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  cameraFallbackActive || zaloCameraWarning || Boolean(cameraError)
+                    ? 'text-amber-600'
+                    : 'text-sky-600'
+                }`}
+              />
               <div className="space-y-1 min-w-0">
                 <p className="font-semibold">
-                  Mở bằng {browserEnv.recommendedBrowser} để camera ổn định nhất
+                  Phát hiện trình duyệt Zalo — nên mở bằng {browserEnv.recommendedBrowser}
                 </p>
-                <p className="text-xs text-sky-900/90 leading-relaxed">
-                  Trình duyệt Zalo đôi khi chặn quyền camera hoặc tự chuyển sang chế độ quay phim. Hãy bấm dấu <strong>⋮</strong> góc trên để mở bằng <strong>{browserEnv.recommendedBrowser}</strong>, hoặc copy link bên dưới rồi dán vào trình duyệt.
+                <p className="text-xs leading-relaxed opacity-90">
+                  Camera trong Zalo có thể tự đổi chế độ quay phim hoặc zoom làm lệch khung căn. Hãy mở bằng Chrome / Safari để chụp ảnh tĩnh trực tiếp ổn định nhất.
                 </p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => void handleOpenInExternalBrowser()}
+                className="min-h-[36px] px-3.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Mở bằng Chrome / Safari</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => void handleCopyShareLink()}
-                className="min-h-[36px] px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="min-h-[36px] px-3 rounded-lg border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
               >
                 {copiedShareLink ? (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    <span>Đã copy link</span>
+                    <span>Đã sao chép</span>
                   </>
                 ) : (
                   <>
                     <Copy className="w-3.5 h-3.5" />
-                    <span>Copy link mở bằng {browserEnv.recommendedBrowser}</span>
+                    <span>Sao chép link</span>
                   </>
                 )}
               </button>
-              <span className="text-[11px] text-sky-800/80 break-all select-all">
-                {APP_CONFIG.OFFICIAL_SHARE_URL}
-              </span>
             </div>
+            {zaloOpenHint && (
+              <p className="text-[11px] leading-relaxed opacity-90">
+                {zaloOpenHint}
+              </p>
+            )}
           </div>
         )}
 

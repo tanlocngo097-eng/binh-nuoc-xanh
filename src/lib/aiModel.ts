@@ -475,9 +475,7 @@ export async function predictTwoFrames(
 export async function fileToModelCanvas(file: File): Promise<HTMLCanvasElement> {
   const media = inspectPickedMediaFile(file);
   if (media.isVideo) {
-    throw new Error(
-      'Tệp vừa chọn là video, không phải ảnh tĩnh. Vui lòng chuyển sang tab Chụp ảnh (Photo) rồi chụp lại.'
-    );
+    throw new Error('Vui lòng chụp ảnh tĩnh, không chọn video.');
   }
   if (!media.ok) {
     throw new Error(

@@ -38,6 +38,12 @@ const VIDEO_EXTENSIONS = new Set([
   '3gpp',
   'mkv',
   'avi',
+  'ogv',
+  'flv',
+  'wmv',
+  'ts',
+  'mts',
+  'm2ts',
 ]);
 
 function getExtension(fileName: string): string {
