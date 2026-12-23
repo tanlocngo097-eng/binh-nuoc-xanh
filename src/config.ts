@@ -9,6 +9,7 @@ export const APP_CONFIG = {
   AI_MODEL_URL: 'https://teachablemachine.withgoogle.com/models/uhA_nLFzS/',
   AI_MODEL_VERSION: '2026-12-23T06:27:41.198Z', // tự động kiểm tra timestamp mới nhất từ metadata.json; giá trị này làm fallback
   AI_LOCAL_FALLBACK_URL: './model/',
+  OFFICIAL_SHARE_URL: 'https://tanlocngo097-eng.github.io/binh-nuoc-xanh/#/',
   AI_VALID_LABEL: 'binh_ca_nhan',
   AI_INVALID_LABEL: 'khong_hop_le',
   AI_CONFIDENCE_THRESHOLD,

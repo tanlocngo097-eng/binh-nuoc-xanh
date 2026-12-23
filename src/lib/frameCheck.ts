@@ -103,6 +103,26 @@ export function computeDHash(lum: Float32Array, w: number, h: number): string {
   return hex;
 }
 
+/**
+ * Tính 64-bit dHash trực tiếp từ canvas đã center-crop (dùng cho luồng fallback chọn/chụp ảnh rời).
+ */
+export function computeCanvasDHash(canvas: HTMLCanvasElement): string {
+  const sampleW = 64;
+  const sampleH = 64;
+  const ctx = getScratchContext(sampleW, sampleH);
+  if (!ctx || !canvas.width || !canvas.height) return '';
+  ctx.clearRect(0, 0, sampleW, sampleH);
+  ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, sampleW, sampleH);
+  const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
+  const total = sampleW * sampleH;
+  const lum = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const idx = i * 4;
+    lum[i] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+  }
+  return computeDHash(lum, sampleW, sampleH);
+}
+
 export function hammingDistanceHex(hexA: string, hexB: string): number {
   const a = (hexA ?? '').trim().toLowerCase();
   const b = (hexB ?? '').trim().toLowerCase();

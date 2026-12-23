@@ -1,6 +1,7 @@
 import * as tf from '@tensorflow/tfjs';
 import * as tmImage from '@teachablemachine/image';
 import { APP_CONFIG, type AiLabelKey } from '../config';
+import { inspectPickedMediaFile } from './browserEnv';
 import type { AiClassScores } from '../types';
 
 export type ModelLoadStatus = 'idle' | 'loading' | 'warming' | 'ready' | 'error';
@@ -465,27 +466,34 @@ export async function predictTwoFrames(
 }
 
 /**
- * Chuyển 1 File ảnh (chỉ dùng trong chế độ Bản thử nghiệm) sang canvas vuông 224x224
- * để đưa qua cùng luồng dự đoán AI mà không lưu ảnh lên server.
+ * Chuyển 1 File ảnh sang canvas vuông 224x224 (center crop, không lưu lên server).
+ * Tương thích tốt với ảnh JPEG/PNG/WebP/HEIC từ Zalo WebView:
+ * - Chấp nhận ảnh thiếu file.type nhưng đúng phần mở rộng.
+ * - Từ chối rõ ràng tệp video nếu WebView mở nhầm chế độ quay phim.
+ * - Ưu tiên createImageBitmap (tôn trọng hướng xoay EXIF) với fallback thẻ Image.
  */
 export async function fileToModelCanvas(file: File): Promise<HTMLCanvasElement> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Tệp đã chọn không phải hình ảnh hợp lệ.');
+  const media = inspectPickedMediaFile(file);
+  if (media.isVideo) {
+    throw new Error(
+      'Tệp vừa chọn là video, không phải ảnh tĩnh. Vui lòng chuyển sang tab Chụp ảnh (Photo) rồi chụp lại.'
+    );
   }
-  const objectUrl = URL.createObjectURL(file);
-  const img = new Image();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Không thể đọc tệp ảnh.'));
-      img.src = objectUrl;
-    });
-    const natW = img.naturalWidth || img.width;
-    const natH = img.naturalHeight || img.height;
+  if (!media.ok) {
+    throw new Error(
+      'Định dạng tệp không phải hình ảnh hợp lệ (chỉ hỗ trợ JPG, PNG, WebP, HEIC).'
+    );
+  }
+
+  const size = APP_CONFIG.AI_INPUT_SIZE;
+  const drawCroppedToCanvas = (
+    source: CanvasImageSource,
+    natW: number,
+    natH: number
+  ): HTMLCanvasElement => {
     if (!natW || !natH) {
       throw new Error('Kích thước ảnh không hợp lệ.');
     }
-    const size = APP_CONFIG.AI_INPUT_SIZE;
     // Exact center crop matching configured ratio (no background removal, no letterbox bars)
     const cropW = natW * APP_CONFIG.CENTER_CROP.widthRatio;
     const cropH = natH * APP_CONFIG.CENTER_CROP.heightRatio;
@@ -502,8 +510,62 @@ export async function fileToModelCanvas(file: File): Promise<HTMLCanvasElement> 
     const scale = Math.max(size / cropW, size / cropH);
     const dw = cropW * scale;
     const dh = cropH * scale;
-    ctx.drawImage(img, sx, sy, cropW, cropH, (size - dw) / 2, (size - dh) / 2, dw, dh);
+    ctx.drawImage(source, sx, sy, cropW, cropH, (size - dw) / 2, (size - dh) / 2, dw, dh);
     return canvas;
+  };
+
+  // Attempt 1: createImageBitmap (handles EXIF orientation & avoids large DOM Image overhead)
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return drawCroppedToCanvas(bitmap, bitmap.width, bitmap.height);
+    } catch {
+      // Some WebViews don't support options object or fail on HEIC -> try fallback without options / Image
+      if (bitmap) {
+        bitmap.close();
+        bitmap = null;
+      }
+      try {
+        bitmap = await createImageBitmap(file);
+        return drawCroppedToCanvas(bitmap, bitmap.width, bitmap.height);
+      } catch {
+        // Fall through to HTMLImageElement decoding
+      } finally {
+        bitmap?.close();
+      }
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  // Attempt 2: Classic Image + Object URL decoding
+  const objectUrl = URL.createObjectURL(file);
+  const img = new Image();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error('Quá thời gian giải mã ảnh. Hãy thử chụp lại hoặc mở bằng Chrome/Safari.'));
+      }, 10000);
+      img.onload = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      img.onerror = () => {
+        window.clearTimeout(timer);
+        reject(
+          new Error(
+            media.isHeic
+              ? 'Trình duyệt này chưa giải mã được ảnh HEIC/HEIF. Vui lòng chụp bằng camera trực tiếp hoặc mở bằng Safari/Chrome.'
+              : 'Không thể giải mã tệp ảnh. Hãy thử chụp lại ở định dạng JPG/PNG.'
+          )
+        );
+      };
+      img.src = objectUrl;
+    });
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    return drawCroppedToCanvas(img, natW, natH);
   } finally {
     img.src = '';
     URL.revokeObjectURL(objectUrl);

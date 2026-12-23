@@ -10,8 +10,10 @@ import {
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Loader2,
   RefreshCw,
   RotateCw,
@@ -19,6 +21,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config';
+import {
+  copyTextToClipboard,
+  detectBrowserEnv,
+  inspectPickedMediaFile,
+} from '../lib/browserEnv';
 import {
   disposeCanvas,
   fileToModelCanvas,
@@ -43,6 +50,7 @@ import {
 } from '../lib/bottleSignature';
 import {
   captureGuideFrameCanvas,
+  computeCanvasDHash,
   hammingDistanceHex,
   runFramePreCheck,
   type FrameIssueCode,
@@ -271,12 +279,27 @@ export function StudentView({ mode }: StudentViewProps) {
   const [modelStatus, setModelStatus] = useState<ModelLoadStatus>('idle');
   const [modelError, setModelError] = useState<string | null>(null);
 
+  // Browser environment detection (Zalo In-App Browser on Android/iOS)
+  const browserEnv = useMemo(() => detectBrowserEnv(), []);
+
   // Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraFallbackActive, setCameraFallbackActive] = useState(false);
+  const [zaloCameraWarning, setZaloCameraWarning] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  // Safe 2-shot still-photo fallback state (NO capture="environment" / NO camcorder mode)
+  const fallbackFileInputRef = useRef<HTMLInputElement | null>(null);
+  const fallbackFrontCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackFrontDHashRef = useRef<string | null>(null);
+  const [fallbackStep, setFallbackStep] = useState<'front' | 'rotate'>('front');
+  const [fallbackFrontPreview, setFallbackFrontPreview] = useState<string | null>(null);
+  const [fallbackBusy, setFallbackBusy] = useState(false);
 
   // Phase 1 lightweight object-in-frame indicator state (no auto-capture!)
   const [phase, setPhase] = useState<CapturePhase>('align_front');
@@ -656,6 +679,12 @@ export function StudentView({ mode }: StudentViewProps) {
     frontLightingWarningRef.current = null;
     captureStartedAtRef.current = null;
     setFrontCapturedPreview(null);
+    disposeCanvas(fallbackFrontCanvasRef.current);
+    fallbackFrontCanvasRef.current = null;
+    fallbackFrontDHashRef.current = null;
+    setFallbackFrontPreview(null);
+    setFallbackStep('front');
+    setFallbackBusy(false);
     prevSigRef.current = null;
     frozenTicksRef.current = 0;
     setPendingUploadFront(null);
@@ -687,10 +716,28 @@ export function StudentView({ mode }: StudentViewProps) {
 
   useEffect(() => {
     return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       stopCamera();
       clearSnapshots();
     };
   }, [stopCamera, clearSnapshots]);
+
+  const handleCopyShareLink = useCallback(async () => {
+    const ok = await copyTextToClipboard(APP_CONFIG.OFFICIAL_SHARE_URL);
+    if (ok) {
+      setCopiedShareLink(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedShareLink(false);
+      }, 2500);
+    }
+  }, []);
 
   const openCamera = useCallback(async () => {
     setCameraError(null);
@@ -698,6 +745,8 @@ export function StudentView({ mode }: StudentViewProps) {
     setRejectedOutcome(null);
     setApprovedOutcome(null);
     setUploadError(null);
+    setCameraFallbackActive(false);
+    setZaloCameraWarning(false);
 
     if (!selectedClass) {
       setSubmitError('Vui lòng chọn lớp trước khi mở camera.');
@@ -710,8 +759,14 @@ export function StudentView({ mode }: StudentViewProps) {
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraFallbackActive(true);
+      if (browserEnv.isZalo) {
+        setZaloCameraWarning(true);
+      }
       setCameraError(
-        'Trình duyệt không hỗ trợ mở camera trực tiếp. Hãy dùng Chrome hoặc Safari bản mới và cấp quyền camera.'
+        browserEnv.isZalo
+          ? 'Trình duyệt Zalo không hỗ trợ mở camera trực tiếp. Bạn có thể chụp bằng chế độ dự phòng bên dưới hoặc mở bằng Chrome/Safari.'
+          : 'Trình duyệt không hỗ trợ mở camera trực tiếp. Bạn có thể chụp/chọn ảnh dự phòng bên dưới hoặc dùng Chrome/Safari bản mới.'
       );
       return;
     }
@@ -720,30 +775,137 @@ export function StudentView({ mode }: StudentViewProps) {
     setCameraOpen(true);
     setCameraReady(false);
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+    // Progressive constraints so Zalo/Android WebView never fails on strict ideal dimensions
+    const attempts: MediaStreamConstraints[] = [
+      {
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 960 },
           height: { ideal: 1280 },
         },
         audio: false,
-      });
-      streamRef.current = stream;
-      const videoEl = videoRef.current;
-      if (videoEl) {
-        videoEl.srcObject = stream;
-        await videoEl.play();
+      },
+      {
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      },
+      {
+        video: true,
+        audio: false,
+      },
+    ];
+
+    let stream: MediaStream | null = null;
+    let lastError: unknown = null;
+
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastError = err;
+        const name = err instanceof Error ? err.name : '';
+        // Permission denied or insecure context -> do not waste time retrying
+        if (
+          name === 'NotAllowedError' ||
+          name === 'PermissionDeniedError' ||
+          name === 'SecurityError'
+        ) {
+          break;
+        }
+      }
+    }
+
+    if (!stream) {
+      stopCamera();
+      setCameraFallbackActive(true);
+      if (browserEnv.isZalo) {
+        setZaloCameraWarning(true);
+      }
+      const errName = lastError instanceof Error ? lastError.name : '';
+      const isDenied =
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        errName === 'SecurityError';
+      setCameraError(
+        isDenied
+          ? browserEnv.isZalo
+            ? `Quyền camera trong Zalo đang bị chặn. Hãy dùng nút chụp ảnh dự phòng bên dưới hoặc mở bằng ${browserEnv.recommendedBrowser}.`
+            : 'Bạn đã từ chối quyền camera. Hãy cấp lại quyền trong cài đặt trình duyệt hoặc dùng nút chụp ảnh dự phòng bên dưới.'
+          : browserEnv.isZalo
+          ? `Không thể khởi động luồng camera trực tiếp trong Zalo. Hãy dùng nút chụp ảnh dự phòng bên dưới hoặc mở bằng ${browserEnv.recommendedBrowser}.`
+          : 'Không thể mở camera trực tiếp. Hãy thử lại hoặc dùng nút chụp ảnh dự phòng bên dưới.'
+      );
+      return;
+    }
+
+    streamRef.current = stream;
+
+    // Wait 1 frame if React hasn't attached the <video> ref yet
+    let videoEl = videoRef.current;
+    if (!videoEl) {
+      await yieldToUi();
+      videoEl = videoRef.current;
+    }
+
+    if (!videoEl) {
+      for (const track of stream.getTracks()) track.stop();
+      streamRef.current = null;
+      stopCamera();
+      setCameraFallbackActive(true);
+      setCameraError('Không thể gắn luồng camera. Vui lòng dùng nút chụp ảnh dự phòng bên dưới.');
+      return;
+    }
+
+    try {
+      // Required on iOS Zalo WKWebView to prevent fullscreen player takeover / stalled video
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.setAttribute('playsinline', 'true');
+      videoEl.setAttribute('webkit-playsinline', 'true');
+      videoEl.srcObject = stream;
+
+      if (videoEl.readyState < 1) {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 4000);
+          const onMeta = () => {
+            window.clearTimeout(timer);
+            videoEl?.removeEventListener('loadedmetadata', onMeta);
+            resolve();
+          };
+          videoEl?.addEventListener('loadedmetadata', onMeta);
+        });
+      }
+
+      await videoEl.play();
+
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
         setCameraReady(true);
+      } else {
+        // Give mobile WebView a short extra tick to emit first decoded frame dimensions
+        window.setTimeout(() => {
+          const currentVideo = videoRef.current;
+          if (currentVideo && currentVideo.videoWidth > 0 && currentVideo.videoHeight > 0) {
+            setCameraReady(true);
+          } else {
+            stopCamera();
+            setCameraFallbackActive(true);
+            if (browserEnv.isZalo) setZaloCameraWarning(true);
+            setCameraError(
+              'Camera mở lên nhưng chưa trả về hình ảnh. Bạn hãy dùng nút chụp ảnh dự phòng bên dưới hoặc mở bằng Chrome/Safari.'
+            );
+          }
+        }, 1200);
       }
     } catch {
-      setCameraOpen(false);
-      setCameraReady(false);
+      stopCamera();
+      setCameraFallbackActive(true);
+      if (browserEnv.isZalo) setZaloCameraWarning(true);
       setCameraError(
-        'Không thể mở camera. Vui lòng cấp quyền camera trong cài đặt trình duyệt rồi bấm thử lại.'
+        'Trình duyệt không phát được khung hình camera trực tiếp. Hãy dùng nút chụp ảnh dự phòng bên dưới hoặc mở bằng Chrome/Safari.'
       );
     }
-  }, [selectedClass, isTest, shiftEval, clearSnapshots]);
+  }, [selectedClass, isTest, shiftEval, clearSnapshots, stopCamera, browserEnv]);
 
   // Phase 1 ONLY: lightweight near/far framing guide.
   // Never calls AI and never auto-captures!
@@ -1256,6 +1418,112 @@ export function StudentView({ mode }: StudentViewProps) {
     setPhase('align_front');
   };
 
+  // Safe fallback picker click: ALWAYS photo mode (NO capture attribute, never camcorder)
+  const triggerFallbackPhotoPicker = useCallback(() => {
+    const input = fallbackFileInputRef.current;
+    if (!input || !selectedClass || modelStatus !== 'ready' || processing || fallbackBusy) return;
+    setUploadError(null);
+    setSubmitError(null);
+    input.removeAttribute('capture');
+    input.setAttribute('accept', 'image/*');
+    input.value = '';
+    input.click();
+  }, [selectedClass, modelStatus, processing, fallbackBusy]);
+
+  const handleFallbackRetakeFront = useCallback(() => {
+    disposeCanvas(fallbackFrontCanvasRef.current);
+    fallbackFrontCanvasRef.current = null;
+    fallbackFrontDHashRef.current = null;
+    setFallbackFrontPreview(null);
+    setFallbackStep('front');
+    setUploadError(null);
+  }, []);
+
+  const handleFallbackFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedClass || modelStatus !== 'ready' || processing || processingRef.current) {
+      return;
+    }
+
+    setUploadError(null);
+    setRejectedOutcome(null);
+    setApprovedOutcome(null);
+
+    const media = inspectPickedMediaFile(file);
+    if (media.isVideo) {
+      setZaloCameraWarning(true);
+      setUploadError(
+        'Zalo vừa mở chế độ quay video thay vì chụp ảnh. Vui lòng chuyển sang tab Chụp ảnh (Photo) rồi chụp lại, hoặc mở bằng Chrome/Safari.'
+      );
+      return;
+    }
+    if (!media.ok) {
+      setUploadError('Định dạng ảnh chưa hợp lệ. Hãy chọn ảnh JPG, PNG, WebP hoặc HEIC.');
+      return;
+    }
+
+    setFallbackBusy(true);
+    let decodedCanvas: HTMLCanvasElement | null = null;
+    try {
+      decodedCanvas = await fileToModelCanvas(file);
+      const dhash = computeCanvasDHash(decodedCanvas);
+
+      if (fallbackStep === 'front' || !fallbackFrontCanvasRef.current) {
+        disposeCanvas(fallbackFrontCanvasRef.current);
+        fallbackFrontCanvasRef.current = decodedCanvas;
+        fallbackFrontDHashRef.current = dhash;
+        captureStartedAtRef.current =
+          typeof performance !== 'undefined' ? performance.now() : Date.now();
+        setFallbackFrontPreview(decodedCanvas.toDataURL('image/jpeg', 0.6));
+        decodedCanvas = null;
+        setFallbackStep('rotate');
+        return;
+      }
+
+      const frontHash = fallbackFrontDHashRef.current ?? '';
+      if (frontHash && dhash) {
+        const diff = hammingDistanceHex(frontHash, dhash);
+        if (diff < APP_CONFIG.SCAN_GUIDE.rotationMinDiff) {
+          disposeCanvas(decodedCanvas);
+          decodedCanvas = null;
+          setUploadError(
+            'Ảnh 2 còn quá giống ảnh 1 — hãy xoay nhẹ bình khoảng 1/3 vòng rồi chụp/chọn lại ảnh 2.'
+          );
+          return;
+        }
+      }
+
+      const frontCanvas = fallbackFrontCanvasRef.current;
+      fallbackFrontCanvasRef.current = null;
+      const rotateCanvas = decodedCanvas;
+      decodedCanvas = null;
+      setFallbackFrontPreview(null);
+      setFallbackStep('front');
+      fallbackFrontDHashRef.current = null;
+
+      await runAiOnCapturedPair(
+        frontCanvas,
+        rotateCanvas,
+        'file_upload',
+        frontHash || 'fallback-front',
+        dhash || 'fallback-rotate'
+      );
+    } catch (err) {
+      disposeCanvas(decodedCanvas);
+      if (browserEnv.isZalo) {
+        setZaloCameraWarning(true);
+      }
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể giải mã ảnh vừa chụp. Hãy thử chụp lại ở định dạng JPG/PNG.'
+      );
+    } finally {
+      setFallbackBusy(false);
+    }
+  };
+
   // Sandbox-only 2-photo upload test
   const processUploadedFile = async (file: File) => {
     if (!isTest || !selectedClass || modelStatus !== 'ready' || processing || processingRef.current) return;
@@ -1263,8 +1531,16 @@ export function StudentView({ mode }: StudentViewProps) {
     setRejectedOutcome(null);
     setApprovedOutcome(null);
 
-    if (!file.type.startsWith('image/')) {
-      setUploadError('Vui lòng chọn tệp hình ảnh hợp lệ.');
+    const media = inspectPickedMediaFile(file);
+    if (media.isVideo) {
+      setZaloCameraWarning(true);
+      setUploadError(
+        'Tệp vừa chọn là video. Vui lòng chuyển sang tab Chụp ảnh (Photo) và chọn ảnh tĩnh.'
+      );
+      return;
+    }
+    if (!media.ok) {
+      setUploadError('Vui lòng chọn tệp hình ảnh hợp lệ (JPG, PNG, WebP, HEIC).');
       return;
     }
 
@@ -1868,6 +2144,15 @@ export function StudentView({ mode }: StudentViewProps) {
           </div>
         )}
 
+        {/* Hidden safe still-photo fallback input (NO capture attribute -> never forces camcorder) */}
+        <input
+          ref={fallbackFileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleFallbackFileChange}
+          className="hidden"
+        />
+
         {/* Default Idle State */}
         {!cameraOpen && !approvedOutcome && !rejectedOutcome && (
           <div className="space-y-4">
@@ -1903,9 +2188,36 @@ export function StudentView({ mode }: StudentViewProps) {
                       ? `Chờ ${cooldownSec}s để chụp lại`
                       : modelStatus === 'error'
                       ? 'Chưa tải được AI'
+                      : cameraFallbackActive
+                      ? 'Thử mở lại camera trực tiếp'
                       : 'Mở camera chụp ảnh'}
                   </span>
                 </button>
+
+                {/* Fallback 2-shot still-photo picker: ONLY unlocked when getUserMedia fails/is unavailable */}
+                {cameraFallbackActive && (
+                  <button
+                    type="button"
+                    disabled={modelStatus !== 'ready' || processing || fallbackBusy || !canStartCamera}
+                    onClick={triggerFallbackPhotoPicker}
+                    className="min-h-[46px] px-5 rounded-xl border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {fallbackBusy || processing || phase === 'analyzing' ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Camera className="w-4 h-4" />
+                    )}
+                    <span>
+                      {processing || phase === 'analyzing'
+                        ? 'Đang phân tích AI...'
+                        : fallbackBusy
+                        ? 'Đang đọc ảnh...'
+                        : fallbackStep === 'rotate'
+                        ? 'Chụp / chọn ảnh 2 (góc xoay)'
+                        : 'Chụp / chọn ảnh dự phòng (Ảnh 1)'}
+                    </span>
+                  </button>
+                )}
 
                 {/* Sandbox ONLY: optional 2-photo upload test */}
                 {isTest && (
@@ -1932,11 +2244,94 @@ export function StudentView({ mode }: StudentViewProps) {
                 )}
               </div>
 
+              {/* Fallback Shot 1 preview + clear retake button */}
+              {cameraFallbackActive && fallbackStep === 'rotate' && fallbackFrontPreview && (
+                <div className="mx-auto max-w-sm rounded-xl border border-sky-200 bg-sky-50/90 px-3 py-2 flex items-center justify-between gap-3 text-left">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={fallbackFrontPreview}
+                      alt="Ảnh 1 đã chọn"
+                      className="w-10 h-10 rounded-lg object-cover border border-sky-200 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-sky-950 truncate">
+                        Đã nhận ảnh 1 (mặt trước)
+                      </p>
+                      <p className="text-[11px] text-sky-800">
+                        Xoay nhẹ bình rồi bấm chụp/chọn ảnh 2 (chế độ Ảnh).
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleFallbackRetakeFront}
+                    className="shrink-0 min-h-[32px] px-2.5 rounded-lg border border-sky-300 bg-white hover:bg-sky-100 text-xs font-medium text-sky-800 cursor-pointer"
+                  >
+                    Đổi ảnh 1
+                  </button>
+                </div>
+              )}
+
+              {cameraFallbackActive && (
+                <p className="text-[11px] text-slate-500">
+                  Khi cửa sổ camera/tệp mở ra, hãy giữ ở tab <strong>Chụp ảnh (Photo)</strong> — không chọn quay video.
+                </p>
+              )}
+
+              {browserEnv.isZalo && !cameraFallbackActive && !zaloCameraWarning && !cameraError && (
+                <p className="text-[11px] text-slate-500">
+                  Đang mở trong Zalo: nếu camera lỗi quyền hoặc tự chuyển sang quay phim, hãy bấm{' '}
+                  <strong>⋮ → Mở bằng {browserEnv.recommendedBrowser}</strong>.
+                </p>
+              )}
+
               {isTest && pendingUploadFront && (
                 <p className="text-xs text-sky-700">
                   Đã nhận ảnh mặt trước ({pendingUploadFront.name}). Chọn thêm ảnh góc xoay để chạy AI.
                 </p>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Zalo In-App Browser Guidance Banner (auto-shown when camera fails / denied / video mode detected) */}
+        {browserEnv.isZalo && (cameraFallbackActive || zaloCameraWarning || Boolean(cameraError)) && (
+          <div
+            role="status"
+            className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-950 space-y-2.5"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 text-sky-600 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="font-semibold">
+                  Mở bằng {browserEnv.recommendedBrowser} để camera ổn định nhất
+                </p>
+                <p className="text-xs text-sky-900/90 leading-relaxed">
+                  Trình duyệt Zalo đôi khi chặn quyền camera hoặc tự chuyển sang chế độ quay phim. Hãy bấm dấu <strong>⋮</strong> góc trên để mở bằng <strong>{browserEnv.recommendedBrowser}</strong>, hoặc copy link bên dưới rồi dán vào trình duyệt.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyShareLink()}
+                className="min-h-[36px] px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                {copiedShareLink ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Đã copy link</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy link mở bằng {browserEnv.recommendedBrowser}</span>
+                  </>
+                )}
+              </button>
+              <span className="text-[11px] text-sky-800/80 break-all select-all">
+                {APP_CONFIG.OFFICIAL_SHARE_URL}
+              </span>
             </div>
           </div>
         )}
