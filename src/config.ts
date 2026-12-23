@@ -2,16 +2,20 @@
  * Cấu hình tập trung duy nhất cho toàn bộ trang web Bình Nước Xanh.
  * Có thể chỉnh URL mô hình AI, ngưỡng duyệt, khung vùng quét, giờ 2 ca và múi giờ tại đây.
  */
+export const AI_CONFIDENCE_THRESHOLD = 0.9; // Tự duyệt khi CẢ 2 góc đạt >= 90%
+
 export const APP_CONFIG = {
   // Mô hình AI Teachable Machine (2 nhãn: binh_ca_nhan, khong_hop_le)
   AI_MODEL_URL: 'https://teachablemachine.withgoogle.com/models/uhA_nLFzS/',
-  AI_MODEL_VERSION: '2026-12-21T10:55:51.552Z', // tự động kiểm tra timestamp mới nhất từ metadata.json; giá trị này làm fallback
+  AI_MODEL_VERSION: '2026-12-23T06:27:41.198Z', // tự động kiểm tra timestamp mới nhất từ metadata.json; giá trị này làm fallback
   AI_LOCAL_FALLBACK_URL: './model/',
   AI_VALID_LABEL: 'binh_ca_nhan',
   AI_INVALID_LABEL: 'khong_hop_le',
-  AI_MIN_CONFIDENCE: 0.7, // Tự duyệt khi binh_ca_nhan >= 70%
+  AI_CONFIDENCE_THRESHOLD,
+  AI_MIN_CONFIDENCE: AI_CONFIDENCE_THRESHOLD, // Đồng bộ với AI_CONFIDENCE_THRESHOLD = 0.90
   AI_MIN_MARGIN: 0.25, // Và chênh lệch (binh_ca_nhan - khong_hop_le) >= 25%
   AI_INPUT_SIZE: 224,
+  AI_PREDICT_TIMEOUT_MS: 15000, // Timeout an toàn tránh khóa nút khi WebGL/GPU treo
 
   // Tỷ lệ Center Crop vùng trung tâm (0..1) — dùng chung cho đường viền camera & cắt ảnh trước khi đưa vào AI
   CENTER_CROP: {
@@ -51,9 +55,15 @@ export const APP_CONFIG = {
     // Chu kỳ kiểm tra rất nhẹ (ánh sáng, độ nét, camera sống) — KHÔNG gọi AI
     alignCheckIntervalMs: 450,
 
-    // Giới hạn ánh sáng (0..255)
+    // Giới hạn ánh sáng cứng (0..255)
     minBrightness: 36,
     maxBrightness: 242,
+
+    // Ngưỡng cảnh báo sớm "Ánh sáng yếu / chênh sáng" (không hạ ngưỡng AI 90%)
+    warnLowBrightness: 68,
+    warnHighBrightness: 215,
+    warnHighContrastStd: 72,
+    warnUnevenLumaDiff: 58,
 
     // Ngưỡng độ nét tối thiểu (chỉ cảnh báo nhẹ khi rất mờ)
     minSharpness: 5.0,

@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
   afternoon_end text NOT NULL DEFAULT '15:25',
   points_per_cup integer NOT NULL DEFAULT 1 CHECK (points_per_cup >= 1),
   dup_threshold integer NOT NULL DEFAULT 10 CHECK (dup_threshold BETWEEN 0 AND 64),
-  admin_pin text NOT NULL DEFAULT '1234'
+  admin_pin text NOT NULL DEFAULT '1234',
+  grade_shifts jsonb
 );
 
 -- 2. Bảng danh sách lớp
@@ -96,6 +97,9 @@ CREATE POLICY "allow_update_submissions" ON public.submissions
 DROP POLICY IF EXISTS "allow_delete_submissions" ON public.submissions;
 CREATE POLICY "allow_delete_submissions" ON public.submissions
   FOR DELETE TO anon, authenticated USING (true);
+
+-- Bật Supabase Realtime cho 3 bảng để điện thoại và máy tính tự đồng bộ ngay lập tức
+ALTER PUBLICATION supabase_realtime ADD TABLE public.app_settings, public.classes, public.submissions;
 
 -- Làm mới schema cache của PostgREST ngay lập tức
 NOTIFY pgrst, 'reload schema';

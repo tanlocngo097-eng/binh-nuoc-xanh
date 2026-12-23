@@ -3,25 +3,140 @@ import * as tmImage from '@teachablemachine/image';
 import { APP_CONFIG, type AiLabelKey } from '../config';
 import type { AiClassScores } from '../types';
 
-export type ModelLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
+export type ModelLoadStatus = 'idle' | 'loading' | 'warming' | 'ready' | 'error';
 
 export interface AiPredictionResult {
   topLabel: AiLabelKey;
-  confidence: number; // 0..1
+  confidence: number; // 0..1 (trung bình 2 bước)
+  frontValidConfidence: number; // 0..1 điểm binh_ca_nhan ảnh 1
+  rotateValidConfidence: number; // 0..1 điểm binh_ca_nhan ảnh 2
   margin: number; // binh_ca_nhan - khong_hop_le (-1..1)
   scores: AiClassScores;
   frontScores: AiClassScores;
   rotateScores: AiClassScores;
   isValid: boolean;
-  rejectReason?: 'invalid_label' | 'low_confidence' | 'low_margin';
+  rejectReason?:
+    | 'invalid_label'
+    | 'low_confidence'
+    | 'low_confidence_shot1'
+    | 'low_confidence_shot2'
+    | 'low_margin';
+  durationMs: number;
   modelSource: 'remote' | 'local';
 }
+
+export interface PredictOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+type StatusListener = (status: ModelLoadStatus, error?: string | null) => void;
 
 let cachedModel: tmImage.CustomMobileNet | null = null;
 let cachedSource: 'remote' | 'local' = 'remote';
 let loadPromise: Promise<tmImage.CustomMobileNet> | null = null;
+let isWarmedUp = false;
+let isPredicting = false;
+let activePredictRunId = 0;
+let tfProdEnabled = false;
 let currentStatus: ModelLoadStatus = 'idle';
 let lastErrorMessage: string | null = null;
+const statusListeners = new Set<StatusListener>();
+
+function emitStatus(status: ModelLoadStatus, error: string | null = null): void {
+  currentStatus = status;
+  lastErrorMessage = error;
+  for (const listener of statusListeners) {
+    try {
+      listener(status, error);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+/**
+ * Nhường 1 khung hình cho trình duyệt kịp vẽ trạng thái loading / phản hồi nút bấm trước khi chạy AI.
+ */
+export function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        window.setTimeout(resolve, 0);
+      });
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+export function isAiPredicting(): boolean {
+  return isPredicting;
+}
+
+/**
+ * Mở khóa an toàn khi người dùng bấm "Reset camera / Chụp lại từ đầu"
+ * (tránh kẹt khóa vĩnh viễn nếu trình duyệt di động treo Promise WebGL).
+ */
+export function resetAiPredictLock(): void {
+  activePredictRunId += 1;
+  isPredicting = false;
+}
+
+function createAbortError(message = 'Đã hủy lượt xử lý AI.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      window.clearTimeout(timerId);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError());
+    };
+    const timerId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new Error('Xử lý AI mất quá nhiều thời gian — hãy bấm Reset camera / Chụp lại từ đầu.')
+      );
+    }, timeoutMs);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
 
 function ensureTrailingSlash(url: string): string {
   return url.endsWith('/') ? url : `${url}/`;
@@ -33,7 +148,7 @@ function normalizeLabelName(raw: string): AiLabelKey | null {
     cleaned === APP_CONFIG.AI_VALID_LABEL ||
     cleaned.includes('binh_ca_nhan') ||
     cleaned.includes('bình_cá_nhân') ||
-    cleaned.includes('hop_le') && !cleaned.includes('khong') && !cleaned.includes('không')
+    (cleaned.includes('hop_le') && !cleaned.includes('khong') && !cleaned.includes('không'))
   ) {
     return APP_CONFIG.AI_VALID_LABEL;
   }
@@ -51,48 +166,96 @@ export function getAiModelState(): {
   status: ModelLoadStatus;
   error: string | null;
   source: 'remote' | 'local';
+  warmedUp: boolean;
 } {
   return {
     status: currentStatus,
     error: lastErrorMessage,
     source: cachedSource,
+    warmedUp: isWarmedUp,
   };
 }
 
 /**
- * Tải mô hình AI Teachable Machine 1 lần duy nhất cho phiên trình duyệt.
- * Ưu tiên URL từ config (tận dụng HTTP cache trình duyệt), sau đó tự fallback về `./model/` nếu có.
+ * Làm nóng (warm-up) WebGL shader bằng 1 canvas trống 224x224 ngay sau khi tải model.
+ * Tensor trung gian do tmImage.predict tự giải phóng qua tf.tidy() + logits.dispose(),
+ * canvas tạm được thu hồi ngay trong finally.
+ */
+async function warmUpModel(model: tmImage.CustomMobileNet): Promise<void> {
+  if (isWarmedUp) return;
+
+  const size = APP_CONFIG.AI_INPUT_SIZE;
+  const dummyCanvas = document.createElement('canvas');
+  dummyCanvas.width = size;
+  dummyCanvas.height = size;
+
+  try {
+    const ctx = dummyCanvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#808080';
+      ctx.fillRect(0, 0, size, size);
+    }
+
+    await yieldToUi();
+    // Pre-compile WebGL shaders along the exact fromPixels -> normalize -> MobileNetV2 -> softmax path
+    await model.predict(dummyCanvas, false);
+    isWarmedUp = true;
+  } catch {
+    // Non-fatal fallback: keep model usable even if warm-up hits a transient WebGL quirk
+    isWarmedUp = true;
+  } finally {
+    disposeCanvas(dummyCanvas);
+  }
+}
+
+/**
+ * Tải + làm nóng mô hình AI Teachable Machine đúng 1 lần duy nhất cho phiên trình duyệt (singleton).
+ * Ưu tiên URL từ config (tận dụng HTTP cache theo version metadata.json), sau đó tự fallback về `./model/` nếu có.
  */
 export async function loadAiModel(
-  onStatusChange?: (status: ModelLoadStatus, error?: string | null) => void
+  onStatusChange?: StatusListener
 ): Promise<tmImage.CustomMobileNet> {
-  if (cachedModel) {
-    currentStatus = 'ready';
-    onStatusChange?.('ready', null);
+  if (onStatusChange) {
+    statusListeners.add(onStatusChange);
+  }
+
+  if (cachedModel && isWarmedUp) {
+    emitStatus('ready', null);
+    if (onStatusChange) {
+      // Remove one-shot caller only after initial sync handled by consumer if needed
+      statusListeners.delete(onStatusChange);
+    }
     return cachedModel;
   }
 
   if (loadPromise) {
-    currentStatus = 'loading';
-    onStatusChange?.('loading', null);
-    return loadPromise;
+    onStatusChange?.(currentStatus, lastErrorMessage);
+    try {
+      return await loadPromise;
+    } finally {
+      if (onStatusChange) statusListeners.delete(onStatusChange);
+    }
   }
 
-  currentStatus = 'loading';
-  lastErrorMessage = null;
-  onStatusChange?.('loading', null);
+  emitStatus('loading', null);
 
   loadPromise = (async () => {
     try {
+      if (!tfProdEnabled) {
+        tf.enableProdMode();
+        tfProdEnabled = true;
+      }
       await tf.ready();
     } catch {
       // Ignore backend warning; tmImage will initialize default backend
     }
 
+    await yieldToUi();
+
     const remoteBase = ensureTrailingSlash(APP_CONFIG.AI_MODEL_URL);
-    const cacheMarkerKey = `eco-bottle-tm-ver:${remoteBase}`;
     try {
       // Check live metadata.json (tiny ~200B) so re-trained models at the same URL auto-refresh
+      // WITHOUT double-downloading model.weights.bin.
       let liveVersion: string = APP_CONFIG.AI_MODEL_VERSION;
       try {
         const metaRes = await fetch(`${remoteBase}metadata.json?t=${Date.now()}`, {
@@ -108,35 +271,18 @@ export async function loadAiModel(
         // Ignore and fall back to configured version
       }
 
-      let cachedVersion: string | null = null;
-      try {
-        cachedVersion = localStorage.getItem(cacheMarkerKey);
-      } catch {
-        cachedVersion = null;
-      }
-
-      if (cachedVersion !== liveVersion) {
-        await Promise.allSettled([
-          fetch(`${remoteBase}model.json`, { cache: 'reload' }),
-          fetch(`${remoteBase}metadata.json`, { cache: 'reload' }),
-          fetch(`${remoteBase}model.weights.bin`, { cache: 'reload' }),
-        ]);
-      }
-
       const versionKey = encodeURIComponent(liveVersion);
       const model = await tmImage.load(
         `${remoteBase}model.json?v=${versionKey}`,
         `${remoteBase}metadata.json?v=${versionKey}`
       );
-      try {
-        localStorage.setItem(cacheMarkerKey, liveVersion);
-      } catch {
-        // Ignore storage errors
-      }
+
       cachedModel = model;
       cachedSource = 'remote';
-      currentStatus = 'ready';
-      onStatusChange?.('ready', null);
+
+      emitStatus('warming', null);
+      await warmUpModel(model);
+      emitStatus('ready', null);
       return model;
     } catch (remoteErr) {
       // Fallback sang thư mục local /model/ nếu có
@@ -148,24 +294,32 @@ export async function loadAiModel(
         );
         cachedModel = localModel;
         cachedSource = 'local';
-        currentStatus = 'ready';
-        onStatusChange?.('ready', null);
+
+        emitStatus('warming', null);
+        await warmUpModel(localModel);
+        emitStatus('ready', null);
         return localModel;
       } catch {
-        currentStatus = 'error';
         const msg =
           remoteErr instanceof Error && remoteErr.message
             ? `Không thể tải mô hình AI (${remoteErr.message}). Kiểm tra kết nối mạng và thử lại.`
             : 'Không thể tải mô hình AI. Vui lòng kiểm tra kết nối mạng và thử lại.';
-        lastErrorMessage = msg;
+        cachedModel = null;
+        isWarmedUp = false;
         loadPromise = null;
-        onStatusChange?.('error', msg);
+        emitStatus('error', msg);
         throw new Error(msg);
       }
     }
   })();
 
-  return loadPromise;
+  try {
+    return await loadPromise;
+  } finally {
+    if (onStatusChange) {
+      statusListeners.delete(onStatusChange);
+    }
+  }
 }
 
 function mapPredictionsToScores(
@@ -201,61 +355,113 @@ function mapPredictionsToScores(
 }
 
 /**
- * Dự đoán trên cả 2 khung hình (mặt trước + góc xoay), lấy điểm trung bình từng nhãn.
+ * Dự đoán tuần tự trên cả 2 khung hình (mặt trước -> nhường 1 frame -> góc xoay),
+ * chặn gọi predict() chồng chéo, có timeout + AbortSignal an toàn và yêu cầu
+ * CẢ 2 góc đều đạt ngưỡng AI_CONFIDENCE_THRESHOLD (>= 90%).
  */
 export async function predictTwoFrames(
   frontCanvas: HTMLCanvasElement,
-  rotateCanvas: HTMLCanvasElement
+  rotateCanvas: HTMLCanvasElement,
+  options?: PredictOptions
 ): Promise<AiPredictionResult> {
-  const model = await loadAiModel();
-
-  const [frontRaw, rotateRaw] = await Promise.all([
-    model.predict(frontCanvas, false),
-    model.predict(rotateCanvas, false),
-  ]);
-
-  const frontScores = mapPredictionsToScores(frontRaw);
-  const rotateScores = mapPredictionsToScores(rotateRaw);
-
-  const avgValid = Number(
-    ((frontScores.binh_ca_nhan + rotateScores.binh_ca_nhan) / 2).toFixed(4)
-  );
-  const avgInvalid = Number(
-    ((frontScores.khong_hop_le + rotateScores.khong_hop_le) / 2).toFixed(4)
-  );
-
-  const scores: AiClassScores = {
-    binh_ca_nhan: avgValid,
-    khong_hop_le: avgInvalid,
-  };
-
-  const topLabel: AiLabelKey =
-    avgValid >= avgInvalid ? APP_CONFIG.AI_VALID_LABEL : APP_CONFIG.AI_INVALID_LABEL;
-  const confidence = Math.max(avgValid, avgInvalid);
-  const margin = Number((avgValid - avgInvalid).toFixed(4));
-
-  let rejectReason: AiPredictionResult['rejectReason'];
-  if (topLabel !== APP_CONFIG.AI_VALID_LABEL) {
-    rejectReason = 'invalid_label';
-  } else if (avgValid < APP_CONFIG.AI_MIN_CONFIDENCE) {
-    rejectReason = 'low_confidence';
-  } else if (margin < APP_CONFIG.AI_MIN_MARGIN) {
-    rejectReason = 'low_margin';
+  if (isPredicting) {
+    throw new Error('AI đang xử lý lượt chụp trước, vui lòng chờ giây lát.');
   }
 
-  const isValid = !rejectReason;
+  const timeoutMs = options?.timeoutMs ?? APP_CONFIG.AI_PREDICT_TIMEOUT_MS;
+  const signal = options?.signal;
+  const runId = ++activePredictRunId;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  isPredicting = true;
 
-  return {
-    topLabel,
-    confidence,
-    margin,
-    scores,
-    frontScores,
-    rotateScores,
-    isValid,
-    rejectReason,
-    modelSource: cachedSource,
-  };
+  try {
+    const model = await raceWithTimeoutAndAbort(loadAiModel(), timeoutMs, signal);
+
+    if (signal?.aborted || activePredictRunId !== runId) {
+      throw createAbortError();
+    }
+
+    // Yield 1 frame before inference so loading UI updates smoothly
+    await yieldToUi();
+    const frontRaw = await raceWithTimeoutAndAbort(
+      model.predict(frontCanvas, false),
+      timeoutMs,
+      signal
+    );
+
+    if (signal?.aborted || activePredictRunId !== runId) {
+      throw createAbortError();
+    }
+
+    // Yield 1 frame between shots so UI stays responsive on mobile GPUs
+    await yieldToUi();
+    const rotateRaw = await raceWithTimeoutAndAbort(
+      model.predict(rotateCanvas, false),
+      timeoutMs,
+      signal
+    );
+
+    const frontScores = mapPredictionsToScores(frontRaw);
+    const rotateScores = mapPredictionsToScores(rotateRaw);
+
+    const avgValid = Number(
+      ((frontScores.binh_ca_nhan + rotateScores.binh_ca_nhan) / 2).toFixed(4)
+    );
+    const avgInvalid = Number(
+      ((frontScores.khong_hop_le + rotateScores.khong_hop_le) / 2).toFixed(4)
+    );
+
+    const scores: AiClassScores = {
+      binh_ca_nhan: avgValid,
+      khong_hop_le: avgInvalid,
+    };
+
+    const topLabel: AiLabelKey =
+      avgValid >= avgInvalid ? APP_CONFIG.AI_VALID_LABEL : APP_CONFIG.AI_INVALID_LABEL;
+    const confidence = Math.max(avgValid, avgInvalid);
+    const margin = Number((avgValid - avgInvalid).toFixed(4));
+    const threshold = APP_CONFIG.AI_CONFIDENCE_THRESHOLD;
+
+    const frontTopInvalid = frontScores.binh_ca_nhan < frontScores.khong_hop_le;
+    const rotateTopInvalid = rotateScores.binh_ca_nhan < rotateScores.khong_hop_le;
+    const frontPassed = frontScores.binh_ca_nhan >= threshold;
+    const rotatePassed = rotateScores.binh_ca_nhan >= threshold;
+
+    let rejectReason: AiPredictionResult['rejectReason'];
+    if (topLabel !== APP_CONFIG.AI_VALID_LABEL || frontTopInvalid || rotateTopInvalid) {
+      rejectReason = 'invalid_label';
+    } else if (!frontPassed && !rotatePassed) {
+      rejectReason = 'low_confidence';
+    } else if (!frontPassed) {
+      rejectReason = 'low_confidence_shot1';
+    } else if (!rotatePassed) {
+      rejectReason = 'low_confidence_shot2';
+    } else if (margin < APP_CONFIG.AI_MIN_MARGIN) {
+      rejectReason = 'low_margin';
+    }
+
+    const isValid = !rejectReason;
+    const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    return {
+      topLabel,
+      confidence,
+      frontValidConfidence: frontScores.binh_ca_nhan,
+      rotateValidConfidence: rotateScores.binh_ca_nhan,
+      margin,
+      scores,
+      frontScores,
+      rotateScores,
+      isValid,
+      rejectReason,
+      durationMs: Math.max(0, Math.round(endedAt - startedAt)),
+      modelSource: cachedSource,
+    };
+  } finally {
+    if (activePredictRunId === runId) {
+      isPredicting = false;
+    }
+  }
 }
 
 /**

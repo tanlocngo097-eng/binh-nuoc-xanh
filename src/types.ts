@@ -30,13 +30,30 @@ export interface AiClassScores {
   khong_hop_le: number;
 }
 
+export interface LabColor {
+  L: number; // 0..100
+  a: number; // -128..127
+  b: number; // -128..127
+}
+
+export interface HsvColor {
+  h: number; // 0..360
+  s: number; // 0..1
+  v: number; // 0..1
+}
+
 export interface ZoneColorVector {
-  r: number; // 0..255
+  r: number; // 0..255 (đã cân bằng trắng nhẹ)
   g: number; // 0..255
   b: number; // 0..255
   h: number; // 0..360
   s: number; // 0..1
   l: number; // 0..1
+  lab?: LabColor;
+  hsv?: HsvColor;
+  colorName?: string;
+  colorConfidence?: number; // 0..1
+  isDarkShadow?: boolean;
   coverage: number; // 0..1 tỷ lệ vật thể trong vùng
 }
 
@@ -67,6 +84,7 @@ export interface SubmissionMetadata {
   is_test?: boolean;
   out_of_shift_sandbox?: boolean;
   capture_source?: CaptureSource;
+  device_source?: 'Điện thoại' | 'Máy tính';
   points?: number;
   dhash?: string;
   dhash_front?: string;

@@ -29,7 +29,10 @@ import {
 } from '../lib/demoStore';
 import {
   fetchAppSettings,
+  fetchRemoteGradeShifts,
+  GRADE_SHIFT_CONFIG_MARKER,
   isSupabaseConfigured,
+  saveRemoteGradeShifts,
   supabase,
   testSupabaseConnection,
   type ConnectionCheckItem,
@@ -108,6 +111,14 @@ export function AdminView() {
 
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() => loadGradeShiftMap());
+  const [gradeShiftUpdatedAt, setGradeShiftUpdatedAt] = useState<string | null>(null);
+  const [gradeShiftSource, setGradeShiftSource] = useState<
+    'app_settings' | 'submissions_fallback' | 'default' | 'demo'
+  >(useRemote ? 'default' : 'demo');
+  const [savingGradeShift, setSavingGradeShift] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastSyncDevice, setLastSyncDevice] = useState<string | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
   const availableGrades = useMemo(
     () => getAvailableGrades(classes.map((c) => c.name)),
     [classes]
@@ -156,12 +167,21 @@ export function AdminView() {
 
     setLoadingSettings(true);
     try {
-      const { data, error } = await fetchAppSettings({ includePin: true });
+      const [{ data, error }, remoteShifts] = await Promise.all([
+        fetchAppSettings({ includePin: true }),
+        fetchRemoteGradeShifts(getDefaultGradeShiftMap()),
+      ]);
       if (error) throw new Error(error);
       if (data) {
         const merged: AppSettings = { ...DEFAULT_APP_SETTINGS, ...data };
         setSettings(merged);
         setSettingsForm(merged);
+      }
+      if (!remoteShifts.error) {
+        setGradeShifts(remoteShifts.shifts);
+        setGradeShiftSource(remoteShifts.source);
+        setGradeShiftUpdatedAt(remoteShifts.updatedAt);
+        saveGradeShiftMap(remoteShifts.shifts);
       }
     } catch (err) {
       setPinError(
@@ -176,28 +196,28 @@ export function AdminView() {
     void loadSettings();
   }, [loadSettings]);
 
-  const loadWeekData = useCallback(async () => {
+  const loadWeekData = useCallback(async (options?: { silent?: boolean }) => {
     if (!unlocked) return;
+    const silent = Boolean(options?.silent);
 
     if (!useRemote) {
       setClasses(getDemoClasses());
-      if (isTestScope) {
-        setWeekSubmissions(
-          getDemoSubmissions({
+      const demoSubs = isTestScope
+        ? getDemoSubmissions({
             startDate: weekStart,
             endDate: weekEndSunday,
           })
-        );
-      } else {
-        setWeekSubmissions([]);
-      }
+        : [];
+      setWeekSubmissions(demoSubs);
+      setLastSyncedAt(new Date().toISOString());
+      setLastSyncDevice(demoSubs[0]?.features?.device_source ?? null);
       return;
     }
 
     if (!supabase) return;
-    setLoadingData(true);
+    if (!silent) setLoadingData(true);
     try {
-      const [classesRes, subRes] = await Promise.all([
+      const [classesRes, subRes, shiftRes] = await Promise.all([
         supabase
           .from('classes')
           .select('id,name,max_students')
@@ -210,26 +230,93 @@ export function AdminView() {
           .eq('status', 'approved')
           .order('created_at', { ascending: false })
           .limit(2000),
+        fetchRemoteGradeShifts(getDefaultGradeShiftMap()),
       ]);
 
       if (classesRes.error) throw new Error('Không thể tải danh sách lớp.');
       if (subRes.error) throw new Error('Không thể tải dữ liệu tuần thi đua.');
 
+      const subRows = (subRes.data ?? []) as Submission[];
       setClasses((classesRes.data ?? []) as SchoolClass[]);
-      setWeekSubmissions((subRes.data ?? []) as Submission[]);
+      setWeekSubmissions(subRows);
+      setLastSyncedAt(new Date().toISOString());
+      setLastSyncDevice(subRows[0]?.features?.device_source ?? null);
+
+      if (!shiftRes.error) {
+        setGradeShifts(shiftRes.shifts);
+        setGradeShiftSource(shiftRes.source);
+        setGradeShiftUpdatedAt(shiftRes.updatedAt);
+        saveGradeShiftMap(shiftRes.shifts);
+      }
     } catch (err) {
-      showNotice(
-        'err',
-        err instanceof Error ? err.message : 'Không thể tải dữ liệu quản lý.'
-      );
+      if (!silent) {
+        showNotice(
+          'err',
+          err instanceof Error ? err.message : 'Không thể tải dữ liệu quản lý.'
+        );
+      }
     } finally {
-      setLoadingData(false);
+      if (!silent) setLoadingData(false);
     }
   }, [unlocked, useRemote, isTestScope, weekStart, weekEndSunday, showNotice]);
 
   useEffect(() => {
     void loadWeekData();
   }, [loadWeekData]);
+
+  // Supabase Realtime + periodic 15s fallback poll so Admin scoreboard auto-updates from phones
+  useEffect(() => {
+    if (!unlocked || !useRemote || !supabase) return;
+    const client = supabase;
+
+    const channel = client
+      .channel(`admin-sync-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'submissions' },
+        (payload) => {
+          const rec = (payload.new || payload.old) as {
+            status?: string;
+            features?: { algorithm?: string };
+          } | null;
+          if (
+            rec?.status === 'rejected' &&
+            rec?.features?.algorithm === GRADE_SHIFT_CONFIG_MARKER
+          ) {
+            void loadWeekData({ silent: true });
+          } else {
+            void loadWeekData({ silent: true });
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'classes' },
+        () => {
+          void loadWeekData({ silent: true });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_settings' },
+        () => {
+          void loadWeekData({ silent: true });
+        }
+      )
+      .subscribe((status) => {
+        setRealtimeConnected(status === 'SUBSCRIBED');
+      });
+
+    const pollId = window.setInterval(() => {
+      void loadWeekData({ silent: true });
+    }, 15000);
+
+    return () => {
+      setRealtimeConnected(false);
+      window.clearInterval(pollId);
+      void client.removeChannel(channel);
+    };
+  }, [unlocked, useRemote, loadWeekData]);
 
   // Filter strictly by Official vs Test scope AND auto-approved records
   const scopedSubmissions = useMemo(() => {
@@ -542,21 +629,50 @@ export function AdminView() {
     }
   };
 
-  const handleSetGradeShift = (grade: string, session: SessionType) => {
-    const next: GradeShiftMap = { ...gradeShifts, [grade]: session };
+  const persistGradeShifts = async (next: GradeShiftMap, successLabel: string) => {
     setGradeShifts(next);
     saveGradeShiftMap(next);
-    showNotice(
-      'ok',
-      `Đã đặt Khối ${grade} quét vào ${session === 'morning' ? 'Ca sáng' : 'Ca chiều'}.`
+
+    if (!useRemote) {
+      const nowIso = new Date().toISOString();
+      setGradeShiftSource('demo');
+      setGradeShiftUpdatedAt(nowIso);
+      showNotice('ok', `${successLabel} (đã lưu ở chế độ thử nghiệm).`);
+      return;
+    }
+
+    setSavingGradeShift(true);
+    try {
+      const res = await saveRemoteGradeShifts(next, classes[0]?.id);
+      if (!res.ok) {
+        showNotice('err', res.error ?? 'Không thể lưu phân ca lên Supabase.');
+        return;
+      }
+      setGradeShiftSource(res.source);
+      setGradeShiftUpdatedAt(res.updatedAt);
+      showNotice(
+        'ok',
+        `${successLabel} · Đã lưu lên Supabase lúc ${formatTimestampVietnam(res.updatedAt)}.`
+      );
+    } finally {
+      setSavingGradeShift(false);
+    }
+  };
+
+  const handleSetGradeShift = (grade: string, session: SessionType) => {
+    const next: GradeShiftMap = { ...gradeShifts, [grade]: session };
+    void persistGradeShifts(
+      next,
+      `Đã đặt Khối ${grade} quét vào ${session === 'morning' ? 'Ca sáng' : 'Ca chiều'}`
     );
   };
 
   const handleResetGradeShifts = () => {
     const defaults = getDefaultGradeShiftMap();
-    setGradeShifts(defaults);
-    saveGradeShiftMap(defaults);
-    showNotice('ok', 'Đã đặt lại mặc định: Khối 11 & 12 ca sáng, các khối còn lại ca chiều.');
+    void persistGradeShifts(
+      defaults,
+      'Đã đặt lại mặc định: Khối 11 & 12 ca sáng, các khối còn lại ca chiều'
+    );
   };
 
   // Locked Screen
@@ -730,6 +846,13 @@ export function AdminView() {
                 </p>
                 <p className="text-xs text-slate-500">
                   Chỉ cộng điểm Thứ 2 – Thứ 7 (UTC+7)
+                  {lastSyncedAt && (
+                    <span className="tabular-nums">
+                      {' '}· Đồng bộ: {formatTimestampVietnam(lastSyncedAt)}
+                      {useRemote ? (realtimeConnected ? ' (Realtime)' : ' (tự làm mới 15s)') : ' (Sandbox)'}
+                    </span>
+                  )}
+                  {lastSyncDevice && <span> · Gần nhất: {lastSyncDevice}</span>}
                 </p>
               </div>
               <button
@@ -1045,13 +1168,24 @@ export function AdminView() {
                   Phân ca sáng / chiều theo khối lớp
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Mặc định Khối 11 & 12 ca sáng, các khối còn lại ca chiều. Lưu ngay trên trình duyệt này.
+                  {useRemote
+                    ? 'Đồng bộ trực tiếp qua Supabase cho tất cả điện thoại và máy tính.'
+                    : 'Đang ở chế độ thử nghiệm — lưu cục bộ trên trình duyệt này.'}
+                  {gradeShiftUpdatedAt && (
+                    <span className="tabular-nums">
+                      {' '}· Cập nhật gần nhất: {formatTimestampVietnam(gradeShiftUpdatedAt)}
+                      {useRemote && gradeShiftSource === 'submissions_fallback'
+                        ? ' (đồng bộ qua bảng chung)'
+                        : ''}
+                    </span>
+                  )}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={handleResetGradeShifts}
-                className="self-start sm:self-auto min-h-[34px] px-3 rounded-lg border border-slate-200 hover:bg-sky-50 text-xs font-medium text-slate-600 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                disabled={savingGradeShift}
+                className="self-start sm:self-auto min-h-[34px] px-3 rounded-lg border border-slate-200 hover:bg-sky-50 text-xs font-medium text-slate-600 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Mặc định</span>
@@ -1072,8 +1206,9 @@ export function AdminView() {
                     <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/80">
                       <button
                         type="button"
+                        disabled={savingGradeShift}
                         onClick={() => handleSetGradeShift(grade, 'morning')}
-                        className={`min-h-[30px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        className={`min-h-[30px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 ${
                           current === 'morning'
                             ? 'bg-white text-sky-700 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -1083,8 +1218,9 @@ export function AdminView() {
                       </button>
                       <button
                         type="button"
+                        disabled={savingGradeShift}
                         onClick={() => handleSetGradeShift(grade, 'afternoon')}
-                        className={`min-h-[30px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        className={`min-h-[30px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 ${
                           current === 'afternoon'
                             ? 'bg-white text-sky-700 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'

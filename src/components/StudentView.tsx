@@ -24,6 +24,8 @@ import {
   fileToModelCanvas,
   loadAiModel,
   predictTwoFrames,
+  resetAiPredictLock,
+  yieldToUi,
   type AiPredictionResult,
   type ModelLoadStatus,
 } from '../lib/aiModel';
@@ -36,6 +38,7 @@ import {
 import {
   extractBottleSecondaryFeatures,
   findDuplicateByThreeZoneSignature,
+  type DominantColorInfo,
   type SecondaryFeatureResult,
 } from '../lib/bottleSignature';
 import {
@@ -46,16 +49,22 @@ import {
 } from '../lib/frameCheck';
 import {
   fetchAppSettings,
+  fetchRemoteGradeShifts,
+  GRADE_SHIFT_CONFIG_MARKER,
   isSupabaseConfigured,
   supabase,
 } from '../lib/supabase';
 import {
   evaluateClassShift,
   formatSessionLabel,
+  formatTimestampVietnam,
   getAllowedSessionForClass,
+  getAvailableGrades,
+  getDefaultGradeShiftMap,
   getVietnamClock,
   GRADE_SHIFTS_STORAGE_KEY,
   loadGradeShiftMap,
+  saveGradeShiftMap,
   type GradeShiftMap,
 } from '../lib/time';
 import {
@@ -82,6 +91,8 @@ interface ApprovedOutcome {
   session: SessionType;
   points: number;
   confidence: number;
+  shot1Confidence?: number;
+  shot2Confidence?: number;
   margin: number;
   scores: { binh_ca_nhan: number; khong_hop_le: number };
   bodyBaseRatio?: number;
@@ -90,6 +101,9 @@ interface ApprovedOutcome {
     middle: string;
     bottom: string;
   };
+  detectedColor?: DominantColorInfo;
+  durationMs?: number;
+  lightingWarning?: string | null;
   duplicateFlagged?: boolean;
   dupSimilarity?: number;
   outOfShiftSandbox: boolean;
@@ -101,8 +115,13 @@ interface RejectedOutcome {
   title: string;
   reason: string;
   confidence?: number;
+  shot1Confidence?: number;
+  shot2Confidence?: number;
   margin?: number;
   scores?: { binh_ca_nhan: number; khong_hop_le: number };
+  detectedColor?: DominantColorInfo;
+  durationMs?: number;
+  lightingWarning?: string | null;
 }
 
 interface StudentViewProps {
@@ -115,11 +134,17 @@ export function StudentView({ mode }: StudentViewProps) {
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [gradeShifts, setGradeShifts] = useState<GradeShiftMap>(() => loadGradeShiftMap());
+  const [shiftSyncedAt, setShiftSyncedAt] = useState<string | null>(null);
+  const [shiftSyncSource, setShiftSyncSource] = useState<
+    'app_settings' | 'submissions_fallback' | 'default' | 'demo'
+  >(useRemote ? 'default' : 'demo');
+  const [syncingConfig, setSyncingConfig] = useState(false);
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [loadingInit, setLoadingInit] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
   const [clock, setClock] = useState(() => getVietnamClock());
+  const refreshTodayRef = useRef<() => void>(() => {});
 
   // AI Model loading state (only runs prediction in Phase 2 after user taps Capture)
   const [modelStatus, setModelStatus] = useState<ModelLoadStatus>('idle');
@@ -136,11 +161,15 @@ export function StudentView({ mode }: StudentViewProps) {
   const [phase, setPhase] = useState<CapturePhase>('align_front');
   const [frameCode, setFrameCode] = useState<FrameIssueCode>('empty');
   const [frameMessage, setFrameMessage] = useState('Đưa bình vào trong khung hình');
+  const [lightingWarning, setLightingWarning] = useState<string | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [shotStatusNote, setShotStatusNote] = useState<string | null>(null);
 
   // Captured discrete snapshots
   const frontCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frontDHashRef = useRef<string | null>(null);
+  const frontLightingWarningRef = useRef<string | null>(null);
+  const captureStartedAtRef = useRef<number | null>(null);
   const [frontCapturedPreview, setFrontCapturedPreview] = useState<string | null>(null);
   const prevSigRef = useRef<Float32Array | null>(null);
   const frozenTicksRef = useRef(0);
@@ -152,7 +181,12 @@ export function StudentView({ mode }: StudentViewProps) {
   const [isDragging, setIsDragging] = useState(false);
 
   // Outcomes & state
+  const capturingRef = useRef(false);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const processingRef = useRef(false);
   const [processing, setProcessing] = useState(false);
+  const captureAbortRef = useRef<AbortController | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
   const [approvedOutcome, setApprovedOutcome] = useState<ApprovedOutcome | null>(null);
   const [rejectedOutcome, setRejectedOutcome] = useState<RejectedOutcome | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -188,10 +222,19 @@ export function StudentView({ mode }: StudentViewProps) {
     return () => window.clearTimeout(id);
   }, [cooldownSec]);
 
-  // Preload Teachable Machine model in background so Phase 2 is fast
+  // Preload + warm-up Teachable Machine model once (singleton) as soon as camera screen initializes
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const startLoadModel = useCallback(() => {
     setModelError(null);
     loadAiModel((status, err) => {
+      if (!mountedRef.current) return;
       setModelStatus(status);
       if (err) setModelError(err);
     }).catch(() => {
@@ -203,12 +246,16 @@ export function StudentView({ mode }: StudentViewProps) {
     startLoadModel();
   }, [startLoadModel]);
 
-  // Load settings & classes
-  useEffect(() => {
-    let active = true;
-    const loadInit = async () => {
-      setLoadingInit(true);
-      setInitError(null);
+  // Always fetch fresh settings, grade shifts, and classes from Supabase (no stale localStorage lock)
+  const syncRemoteConfig = useCallback(
+    async (options?: { initial?: boolean; silent?: boolean }) => {
+      const initial = Boolean(options?.initial);
+      const silent = Boolean(options?.silent);
+
+      if (initial) setLoadingInit(true);
+      if (!silent) setSyncingConfig(true);
+      if (!silent) setInitError(null);
+
       try {
         const storageKey = isTest ? LAST_CLASS_KEY_TEST : LAST_CLASS_KEY_LIVE;
         const savedId = (() => {
@@ -222,14 +269,17 @@ export function StudentView({ mode }: StudentViewProps) {
         if (!useRemote) {
           const demoSettings = getDemoSettings();
           const demoClasses = getDemoClasses();
-          if (!active) return;
+          const demoShifts = loadGradeShiftMap();
           setSettings(demoSettings);
+          setGradeShifts(demoShifts);
+          setShiftSyncSource('demo');
+          setShiftSyncedAt(new Date().toISOString());
           setClasses(demoClasses);
-          if (savedId && demoClasses.some((c) => c.id === savedId)) {
-            setSelectedClassId(savedId);
-          } else if (demoClasses.length > 0) {
-            setSelectedClassId(demoClasses[0].id);
-          }
+          setSelectedClassId((prev) => {
+            if (prev && demoClasses.some((c) => c.id === prev)) return prev;
+            if (savedId && demoClasses.some((c) => c.id === savedId)) return savedId;
+            return demoClasses[0]?.id ?? '';
+          });
           return;
         }
 
@@ -237,42 +287,116 @@ export function StudentView({ mode }: StudentViewProps) {
           throw new Error('Chưa cấu hình kết nối Supabase cho Bản chính thức.');
         }
 
-        const [settingsRes, classesRes] = await Promise.all([
+        const [settingsRes, gradeShiftRes, classesRes] = await Promise.all([
           fetchAppSettings({ includePin: false }),
+          fetchRemoteGradeShifts(getDefaultGradeShiftMap()),
           supabase
             .from('classes')
             .select('id,name,max_students')
             .order('name', { ascending: true }),
         ]);
 
-        if (!active) return;
         if (settingsRes.data) {
           setSettings({ ...DEFAULT_APP_SETTINGS, ...settingsRes.data });
         }
+
+        if (!gradeShiftRes.error) {
+          setGradeShifts(gradeShiftRes.shifts);
+          setShiftSyncSource(gradeShiftRes.source);
+          setShiftSyncedAt(gradeShiftRes.updatedAt ?? new Date().toISOString());
+          // Mirror latest Supabase config into localStorage ONLY as offline cache
+          saveGradeShiftMap(gradeShiftRes.shifts);
+        }
+
         if (classesRes.error) {
           throw new Error('Không thể tải danh sách lớp từ hệ thống.');
         }
         const rows = (classesRes.data ?? []) as SchoolClass[];
         setClasses(rows);
-        if (savedId && rows.some((c) => c.id === savedId)) {
-          setSelectedClassId(savedId);
-        } else if (rows.length > 0) {
-          setSelectedClassId(rows[0].id);
-        }
+        setSelectedClassId((prev) => {
+          if (prev && rows.some((c) => c.id === prev)) return prev;
+          if (savedId && rows.some((c) => c.id === savedId)) return savedId;
+          return rows[0]?.id ?? '';
+        });
       } catch (err) {
-        if (!active) return;
-        setInitError(
-          err instanceof Error ? err.message : 'Không thể tải dữ liệu lớp học.'
-        );
+        if (!silent) {
+          setInitError(
+            err instanceof Error ? err.message : 'Không thể tải dữ liệu lớp học.'
+          );
+        }
       } finally {
-        if (active) setLoadingInit(false);
+        if (initial) setLoadingInit(false);
+        if (!silent) setSyncingConfig(false);
+      }
+    },
+    [isTest, useRemote]
+  );
+
+  useEffect(() => {
+    void syncRemoteConfig({ initial: true });
+  }, [syncRemoteConfig]);
+
+  // Supabase Realtime + focus/visibility + gentle periodic fallback so phones always get new shifts
+  useEffect(() => {
+    if (!useRemote || !supabase) return;
+    const client = supabase;
+
+    const channel = client
+      .channel(`student-sync-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_settings' },
+        () => {
+          void syncRemoteConfig({ silent: true });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'classes' },
+        () => {
+          void syncRemoteConfig({ silent: true });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'submissions' },
+        (payload) => {
+          const rec = payload.new as { status?: string; features?: { algorithm?: string } } | null;
+          if (
+            rec?.status === 'rejected' &&
+            rec?.features?.algorithm === GRADE_SHIFT_CONFIG_MARKER
+          ) {
+            void syncRemoteConfig({ silent: true });
+          } else if (rec?.status === 'approved') {
+            refreshTodayRef.current();
+          }
+        }
+      )
+      .subscribe();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRemoteConfig({ silent: true });
       }
     };
-    void loadInit();
-    return () => {
-      active = false;
+    const onFocus = () => {
+      void syncRemoteConfig({ silent: true });
     };
-  }, [isTest, useRemote]);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    // Fallback poll every 25s in case Realtime isn't enabled on Supabase Dashboard
+    const pollId = window.setInterval(() => {
+      void syncRemoteConfig({ silent: true });
+    }, 25000);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(pollId);
+      void client.removeChannel(channel);
+    };
+  }, [useRemote, syncRemoteConfig]);
 
   useEffect(() => {
     if (!selectedClassId) return;
@@ -318,6 +442,12 @@ export function StudentView({ mode }: StudentViewProps) {
   }, [selectedClassId, useRemote, clock.workDate]);
 
   useEffect(() => {
+    refreshTodayRef.current = () => {
+      void refreshClassTodayCount();
+    };
+  }, [refreshClassTodayCount]);
+
+  useEffect(() => {
     void refreshClassTodayCount();
   }, [refreshClassTodayCount]);
 
@@ -342,20 +472,35 @@ export function StudentView({ mode }: StudentViewProps) {
   }, [isTest]);
 
   const clearSnapshots = useCallback(() => {
+    captureAbortRef.current?.abort();
+    captureAbortRef.current = null;
+    resetAiPredictLock();
+    capturingRef.current = false;
+    setIsCapturing(false);
+    processingRef.current = false;
+    setProcessing(false);
     disposeCanvas(frontCanvasRef.current);
     frontCanvasRef.current = null;
     frontDHashRef.current = null;
+    frontLightingWarningRef.current = null;
+    captureStartedAtRef.current = null;
     setFrontCapturedPreview(null);
     prevSigRef.current = null;
     frozenTicksRef.current = 0;
     setPendingUploadFront(null);
     setCaptureNotice(null);
+    setShotStatusNote(null);
+    setLightingWarning(null);
     setFrameCode('empty');
     setFrameMessage('Đưa bình vào trong khung hình');
     setPhase('align_front');
   }, []);
 
   const stopCamera = useCallback(() => {
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -454,6 +599,7 @@ export function StudentView({ mode }: StudentViewProps) {
       prevSigRef.current = result.signature;
       setFrameCode(result.code);
       setFrameMessage(result.message);
+      setLightingWarning(result.lightingWarning);
     };
 
     checkOnce();
@@ -470,236 +616,313 @@ export function StudentView({ mode }: StudentViewProps) {
       frontHash: string,
       rotateHash: string
     ) => {
-      if (!selectedClass) return;
+      if (!selectedClass || processingRef.current) {
+        disposeCanvas(frontCanvas);
+        disposeCanvas(rotateCanvas);
+        return;
+      }
+      processingRef.current = true;
+      const abortController = new AbortController();
+      captureAbortRef.current = abortController;
+      const activeLightingWarning = frontLightingWarningRef.current ?? lightingWarning;
+      const pairStartMs =
+        captureStartedAtRef.current ??
+        (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
       setPhase('analyzing');
       setProcessing(true);
+      setShotStatusNote('Đang phân tích 2 góc bằng AI...');
       setCaptureNotice(null);
 
-      let prediction: AiPredictionResult;
-      let secondary: SecondaryFeatureResult;
       try {
-        // Compute local-only 3-zone color signature & body/base ratio BEFORE disposing canvases
-        secondary = extractBottleSecondaryFeatures(frontCanvas);
-        prediction = await predictTwoFrames(frontCanvas, rotateCanvas);
-      } catch (err) {
-        disposeCanvas(frontCanvas);
-        disposeCanvas(rotateCanvas);
-        frontCanvasRef.current = null;
-        setFrontCapturedPreview(null);
-        setProcessing(false);
-        stopCamera();
-        setRejectedOutcome({
-          title: 'Chưa thể chạy AI',
-          reason:
-            err instanceof Error
-              ? err.message
-              : 'Lỗi tải hoặc chạy mô hình AI. Vui lòng thử lại.',
-        });
-        return;
-      } finally {
-        // STRICT PRIVACY: immediately wipe pixel buffers after inference
-        disposeCanvas(frontCanvas);
-        disposeCanvas(rotateCanvas);
-        frontCanvasRef.current = null;
-        setFrontCapturedPreview(null);
-      }
+        // Yield 1 frame so React paints the loading overlay immediately before local analysis & AI
+        await yieldToUi();
 
-      const outOfShiftSandbox = isTest && !shiftEval.isAllowedNow;
-      const effectiveSession: SessionType =
-        shiftEval.activeSession ?? getAllowedSessionForClass(selectedClass.name, gradeShifts);
-      const minPct = Math.round(APP_CONFIG.AI_MIN_CONFIDENCE * 100);
-      const minMarginPct = Math.round(APP_CONFIG.AI_MIN_MARGIN * 100);
-      const validPct = Math.round(prediction.scores.binh_ca_nhan * 100);
-      const invalidPct = Math.round(prediction.scores.khong_hop_le * 100);
-      const marginPct = Math.round(prediction.margin * 100);
-
-      if (!isTest && !shiftEval.isAllowedNow) {
-        setProcessing(false);
-        stopCamera();
-        setRejectedOutcome({
-          title: 'Ngoài ca ghi nhận',
-          reason: shiftEval.reason ?? 'Hiện chưa đúng ca học của lớp.',
-          confidence: prediction.confidence,
-          margin: prediction.margin,
-          scores: prediction.scores,
-        });
-        return;
-      }
-
-      // Strict AI 2-class auto-approval: binh_ca_nhan >= 70% AND (binh_ca_nhan - khong_hop_le) >= 25%
-      if (!prediction.isValid) {
-        setProcessing(false);
-        stopCamera();
-        let reason: string;
-        if (prediction.rejectReason === 'invalid_label') {
-          reason = `AI nhận diện không hợp lệ (${invalidPct}%). Hãy đặt bình/ca cá nhân rõ nét vào giữa khung rồi chụp lại.`;
-        } else if (prediction.rejectReason === 'low_margin') {
-          reason = `Chênh lệch 2 nhãn chưa đạt ${minMarginPct}% (hiện tại: ${marginPct}%). Hãy đặt bình rõ ràng vào vùng trung tâm và chụp lại.`;
-        } else {
-          reason = `Điểm bình cá nhân chưa đạt ${minPct}% (hiện tại: ${validPct}%). Hãy chọn nơi đủ sáng, đặt bình vào giữa khung rồi chụp lại.`;
+        if (abortController.signal.aborted) {
+          return;
         }
-        setRejectedOutcome({
-          title: 'Chưa đạt yêu cầu',
-          reason,
-          confidence: prediction.confidence,
-          margin: prediction.margin,
-          scores: prediction.scores,
-        });
-        return;
-      }
 
-      if (APP_CONFIG.SECONDARY_CHECK.enabled && !secondary.passed) {
-        setProcessing(false);
-        stopCamera();
-        setRejectedOutcome({
-          title: 'Chưa đạt kiểm tra phụ',
-          reason:
-            secondary.reason ??
-            'Đặc trưng ảnh chưa rõ nét. Hãy đặt bình ngay giữa khung và chụp lại.',
-          confidence: prediction.confidence,
-          margin: prediction.margin,
-          scores: prediction.scores,
-        });
-        return;
-      }
-
-      // Layer 3: Duplicate bottle check by 3-zone color signature (same class + session + date UTC+7)
-      let isDuplicateFlag = false;
-      let dupSimilarity = 0;
-      if (APP_CONFIG.DUPLICATE_CHECK.enabled) {
+        let prediction: AiPredictionResult;
+        let secondary: SecondaryFeatureResult;
         try {
-          let existing: Array<{ id: string; signature?: SubmissionMetadata['color_sig_3zone'] }> = [];
-          if (!useRemote) {
-            existing = getDemoSubmissions({
-              classId: selectedClass.id,
-              workDate: clock.workDate,
-              session: effectiveSession,
-            })
-              .filter((s) => s.status === 'approved')
-              .map((s) => ({ id: s.id, signature: s.features?.color_sig_3zone }));
-          } else if (supabase) {
-            const { data: rows } = await supabase
-              .from('submissions')
-              .select('id,features')
-              .eq('class_id', selectedClass.id)
-              .eq('work_date', clock.workDate)
-              .eq('session', effectiveSession)
-              .eq('status', 'approved')
-              .limit(200);
-            existing = (rows ?? []).map((r) => ({
-              id: String(r.id),
-              signature: (r.features as SubmissionMetadata | null)?.color_sig_3zone,
-            }));
+          // Compute local-only perceptual color signature (crop + Gray World WB + CIELAB/HSV) BEFORE disposing canvases
+          secondary = extractBottleSecondaryFeatures(frontCanvas);
+          prediction = await predictTwoFrames(frontCanvas, rotateCanvas, {
+            signal: abortController.signal,
+            timeoutMs: APP_CONFIG.AI_PREDICT_TIMEOUT_MS,
+          });
+        } catch (err) {
+          if (abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return;
           }
+          stopCamera();
+          setRejectedOutcome({
+            title: 'Chưa thể chạy AI',
+            reason:
+              err instanceof Error
+                ? err.message
+                : 'Lỗi tải hoặc chạy mô hình AI. Vui lòng thử lại.',
+            lightingWarning: activeLightingWarning,
+          });
+          return;
+        } finally {
+          // STRICT PRIVACY & MEMORY: immediately wipe pixel buffers after inference
+          disposeCanvas(frontCanvas);
+          disposeCanvas(rotateCanvas);
+          frontCanvasRef.current = null;
+          setFrontCapturedPreview(null);
+        }
 
-          const dupResult = findDuplicateByThreeZoneSignature(secondary.signature, existing);
-          dupSimilarity = dupResult.maxSimilarity;
-          if (dupResult.isDuplicate) {
-            if (APP_CONFIG.DUPLICATE_CHECK.action === 'block') {
-              const simPct = Math.round(dupResult.maxSimilarity * 100);
-              setProcessing(false);
-              stopCamera();
-              setRejectedOutcome({
-                title: 'Nghi ngờ trùng bình',
-                reason: `Bình này có màu 3 vùng (nắp / thân / đáy) giống ${simPct}% với một lượt đã ghi nhận của lớp ${selectedClass.name} trong cùng ca hôm nay.`,
-                confidence: prediction.confidence,
-                scores: prediction.scores,
-              });
-              return;
+        const totalDurationMs = Math.max(
+          prediction.durationMs,
+          Math.round(
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - pairStartMs
+          )
+        );
+
+        // Concise structured log strictly in Sandbox mode
+        if (isTest) {
+          console.info('[Bình Nước Xanh · Sandbox]', {
+            confidence_shot_1: Number(prediction.frontValidConfidence.toFixed(4)),
+            confidence_shot_2: Number(prediction.rotateValidConfidence.toFixed(4)),
+            detected_color_lab: secondary.dominantColor.lab,
+            capture_duration_ms: totalDurationMs,
+          });
+        }
+
+        const outOfShiftSandbox = isTest && !shiftEval.isAllowedNow;
+        const effectiveSession: SessionType =
+          shiftEval.activeSession ?? getAllowedSessionForClass(selectedClass.name, gradeShifts);
+        const minPct = Math.round(APP_CONFIG.AI_CONFIDENCE_THRESHOLD * 100);
+        const minMarginPct = Math.round(APP_CONFIG.AI_MIN_MARGIN * 100);
+        const shot1Pct = Math.round(prediction.frontValidConfidence * 100);
+        const shot2Pct = Math.round(prediction.rotateValidConfidence * 100);
+        const invalidPct = Math.round(prediction.scores.khong_hop_le * 100);
+        const marginPct = Math.round(prediction.margin * 100);
+
+        if (!isTest && !shiftEval.isAllowedNow) {
+          stopCamera();
+          setRejectedOutcome({
+            title: 'Ngoài ca ghi nhận',
+            reason: shiftEval.reason ?? 'Hiện chưa đúng ca học của lớp.',
+            confidence: prediction.confidence,
+            shot1Confidence: prediction.frontValidConfidence,
+            shot2Confidence: prediction.rotateValidConfidence,
+            margin: prediction.margin,
+            scores: prediction.scores,
+            detectedColor: secondary.dominantColor,
+            durationMs: totalDurationMs,
+            lightingWarning: activeLightingWarning,
+          });
+          return;
+        }
+
+        // Strict AI 2-class auto-approval: BOTH shots >= 90%, valid label, AND margin >= 25%
+        if (!prediction.isValid) {
+          stopCamera();
+          const lightHint = activeLightingWarning
+            ? ' (Lưu ý: ánh sáng yếu / chênh sáng có thể làm giảm điểm — hãy di chuyển tới nơi sáng đều hơn, ngưỡng vẫn giữ 90%.)'
+            : '';
+          let reason: string;
+          if (prediction.rejectReason === 'invalid_label') {
+            reason = `Phát hiện vật thể không hợp lệ (${invalidPct}%) — vui lòng đưa rõ bình nước cá nhân vào khung, tránh tay, chân hoặc ly/chai nhựa dùng một lần.${lightHint}`;
+          } else if (prediction.rejectReason === 'low_margin') {
+            reason = `Chênh lệch 2 nhãn chưa đạt ${minMarginPct}% (hiện tại: ${marginPct}%, ảnh 1: ${shot1Pct}%, ảnh 2: ${shot2Pct}%). Hãy đặt bình rõ ràng vào vùng trung tâm và chụp lại.${lightHint}`;
+          } else if (prediction.rejectReason === 'low_confidence_shot1') {
+            reason = `Độ tin cậy ảnh 1 chưa đạt ${minPct}% (ảnh 1: ${shot1Pct}%, ảnh 2: ${shot2Pct}%) — vui lòng đưa rõ bình nước vào khung, tránh tay/chân che khuất.${lightHint}`;
+          } else if (prediction.rejectReason === 'low_confidence_shot2') {
+            reason = `Độ tin cậy ảnh 2 chưa đạt ${minPct}% (ảnh 1: ${shot1Pct}%, ảnh 2: ${shot2Pct}%) — vui lòng xoay rõ bình nước trong khung, tránh tay/chân che khuất.${lightHint}`;
+          } else {
+            reason = `Độ tin cậy chưa đạt ${minPct}% (ảnh 1: ${shot1Pct}%, ảnh 2: ${shot2Pct}%) — vui lòng đưa rõ bình nước vào khung, tránh tay/chân che khuất.${lightHint}`;
+          }
+          setRejectedOutcome({
+            title: 'Chưa đạt yêu cầu',
+            reason,
+            confidence: prediction.confidence,
+            shot1Confidence: prediction.frontValidConfidence,
+            shot2Confidence: prediction.rotateValidConfidence,
+            margin: prediction.margin,
+            scores: prediction.scores,
+            detectedColor: secondary.dominantColor,
+            durationMs: totalDurationMs,
+            lightingWarning: activeLightingWarning,
+          });
+          return;
+        }
+
+        if (APP_CONFIG.SECONDARY_CHECK.enabled && !secondary.passed) {
+          stopCamera();
+          setRejectedOutcome({
+            title: 'Chưa đạt kiểm tra phụ',
+            reason:
+              secondary.reason ??
+              'Đặc trưng ảnh chưa rõ nét. Hãy đặt bình ngay giữa khung và chụp lại.',
+            confidence: prediction.confidence,
+            shot1Confidence: prediction.frontValidConfidence,
+            shot2Confidence: prediction.rotateValidConfidence,
+            margin: prediction.margin,
+            scores: prediction.scores,
+            detectedColor: secondary.dominantColor,
+            durationMs: totalDurationMs,
+            lightingWarning: activeLightingWarning,
+          });
+          return;
+        }
+
+        // Layer 3: Duplicate bottle check by 3-zone color signature (same class + session + date UTC+7)
+        let isDuplicateFlag = false;
+        let dupSimilarity = 0;
+        if (APP_CONFIG.DUPLICATE_CHECK.enabled) {
+          try {
+            let existing: Array<{ id: string; signature?: SubmissionMetadata['color_sig_3zone'] }> = [];
+            if (!useRemote) {
+              existing = getDemoSubmissions({
+                classId: selectedClass.id,
+                workDate: clock.workDate,
+                session: effectiveSession,
+              })
+                .filter((s) => s.status === 'approved')
+                .map((s) => ({ id: s.id, signature: s.features?.color_sig_3zone }));
+            } else if (supabase) {
+              const { data: rows } = await supabase
+                .from('submissions')
+                .select('id,features')
+                .eq('class_id', selectedClass.id)
+                .eq('work_date', clock.workDate)
+                .eq('session', effectiveSession)
+                .eq('status', 'approved')
+                .limit(200);
+              existing = (rows ?? []).map((r) => ({
+                id: String(r.id),
+                signature: (r.features as SubmissionMetadata | null)?.color_sig_3zone,
+              }));
             }
-            isDuplicateFlag = true;
-          }
-        } catch {
-          // Non-blocking fallback if duplicate query fails transiently
-        }
-      }
 
-      const pointsEarned = Math.max(1, settings.points_per_cup || 1);
-      const metadata: SubmissionMetadata = {
-        algorithm: 'tm-tfjs-v1',
-        ai_label: prediction.topLabel,
-        ai_confidence: prediction.confidence,
-        ai_scores: prediction.scores,
-        ai_margin: prediction.margin,
-        crop_ratio: APP_CONFIG.CENTER_CROP.widthRatio,
-        ai_front_scores: prediction.frontScores,
-        ai_rotate_scores: prediction.rotateScores,
-        liveness_verified: true,
-        secondary_check_passed: secondary.passed,
-        body_base_ratio: secondary.bodyToBaseRatio,
-        color_sig_3zone: secondary.signature,
-        dup_similarity: dupSimilarity > 0 ? Number(dupSimilarity.toFixed(4)) : undefined,
-        is_test: isTest,
-        out_of_shift_sandbox: outOfShiftSandbox || undefined,
-        capture_source: source,
-        points: pointsEarned,
-        dhash: frontHash,
-        dhash_front: frontHash,
-        dhash_rotate: rotateHash,
-        model_source: prediction.modelSource,
-        extracted_at: new Date().toISOString(),
-      };
-
-      try {
-        if (!useRemote) {
-          insertDemoSubmission({
-            class_id: selectedClass.id,
-            work_date: clock.workDate,
-            session: effectiveSession,
-            features: metadata,
-            is_duplicate_flag: isDuplicateFlag,
-          });
-        } else if (supabase) {
-          const { error } = await supabase.from('submissions').insert({
-            class_id: selectedClass.id,
-            work_date: clock.workDate,
-            session: effectiveSession,
-            features: metadata,
-            is_duplicate_flag: isDuplicateFlag,
-            is_over_quota_flag: false,
-            status: 'approved',
-          });
-          if (error) {
-            throw new Error('Không thể lưu điểm lên Supabase. Vui lòng thử lại.');
+            const dupResult = findDuplicateByThreeZoneSignature(secondary.signature, existing);
+            dupSimilarity = dupResult.maxSimilarity;
+            if (dupResult.isDuplicate) {
+              if (APP_CONFIG.DUPLICATE_CHECK.action === 'block') {
+                const simPct = Math.round(dupResult.maxSimilarity * 100);
+                stopCamera();
+                setRejectedOutcome({
+                  title: 'Nghi ngờ trùng bình',
+                  reason: `Bình này có màu 3 vùng (nắp / thân / đáy) giống ${simPct}% với một lượt đã ghi nhận của lớp ${selectedClass.name} trong cùng ca hôm nay.`,
+                  confidence: prediction.confidence,
+                  scores: prediction.scores,
+                });
+                return;
+              }
+              isDuplicateFlag = true;
+            }
+          } catch {
+            // Non-blocking fallback if duplicate query fails transiently
           }
         }
 
-        const toRgb = (z: { r: number; g: number; b: number }) => `rgb(${z.r}, ${z.g}, ${z.b})`;
-        setPhase('done');
-        stopCamera();
-        setApprovedOutcome({
-          className: selectedClass.name,
-          workDate: clock.workDate,
-          session: effectiveSession,
+        const deviceSource: 'Điện thoại' | 'Máy tính' =
+          typeof navigator !== 'undefined' &&
+          /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+            ? 'Điện thoại'
+            : 'Máy tính';
+
+        const pointsEarned = Math.max(1, settings.points_per_cup || 1);
+        const metadata: SubmissionMetadata = {
+          algorithm: 'tm-tfjs-v1',
+          ai_label: prediction.topLabel,
+          ai_confidence: prediction.confidence,
+          ai_scores: prediction.scores,
+          ai_margin: prediction.margin,
+          crop_ratio: APP_CONFIG.CENTER_CROP.widthRatio,
+          ai_front_scores: prediction.frontScores,
+          ai_rotate_scores: prediction.rotateScores,
+          liveness_verified: true,
+          secondary_check_passed: secondary.passed,
+          body_base_ratio: secondary.bodyToBaseRatio,
+          color_sig_3zone: secondary.signature,
+          dup_similarity: dupSimilarity > 0 ? Number(dupSimilarity.toFixed(4)) : undefined,
+          is_test: isTest,
+          out_of_shift_sandbox: outOfShiftSandbox || undefined,
+          capture_source: source,
+          device_source: deviceSource,
           points: pointsEarned,
-          confidence: prediction.confidence,
-          margin: prediction.margin,
-          scores: prediction.scores,
-          bodyBaseRatio: secondary.bodyToBaseRatio,
-          zoneColors: {
-            top: toRgb(secondary.signature.top),
-            middle: toRgb(secondary.signature.middle),
-            bottom: toRgb(secondary.signature.bottom),
-          },
-          duplicateFlagged: isDuplicateFlag,
-          dupSimilarity,
-          outOfShiftSandbox,
-          isSundaySandbox: isTest && shiftEval.isSunday,
-          isTest,
-        });
-        setCooldownSec(
-          isTest
-            ? APP_CONFIG.SCAN_GUIDE.cooldownSecondsTest
-            : APP_CONFIG.SCAN_GUIDE.cooldownSecondsLive
-        );
-        void refreshClassTodayCount();
-      } catch (err) {
-        stopCamera();
-        setSubmitError(
-          err instanceof Error ? err.message : 'Không thể ghi nhận lượt chụp.'
-        );
+          dhash: frontHash,
+          dhash_front: frontHash,
+          dhash_rotate: rotateHash,
+          model_source: prediction.modelSource,
+          extracted_at: new Date().toISOString(),
+        };
+
+        try {
+          if (!useRemote) {
+            insertDemoSubmission({
+              class_id: selectedClass.id,
+              work_date: clock.workDate,
+              session: effectiveSession,
+              features: metadata,
+              is_duplicate_flag: isDuplicateFlag,
+            });
+          } else if (supabase) {
+            const { error } = await supabase.from('submissions').insert({
+              class_id: selectedClass.id,
+              work_date: clock.workDate,
+              session: effectiveSession,
+              features: metadata,
+              is_duplicate_flag: isDuplicateFlag,
+              is_over_quota_flag: false,
+              status: 'approved',
+            });
+            if (error) {
+              throw new Error('Không thể lưu điểm lên Supabase. Vui lòng thử lại.');
+            }
+          }
+
+          const toRgb = (z: { r: number; g: number; b: number }) => `rgb(${z.r}, ${z.g}, ${z.b})`;
+          setPhase('done');
+          stopCamera();
+          setApprovedOutcome({
+            className: selectedClass.name,
+            workDate: clock.workDate,
+            session: effectiveSession,
+            points: pointsEarned,
+            confidence: prediction.confidence,
+            shot1Confidence: prediction.frontValidConfidence,
+            shot2Confidence: prediction.rotateValidConfidence,
+            margin: prediction.margin,
+            scores: prediction.scores,
+            bodyBaseRatio: secondary.bodyToBaseRatio,
+            zoneColors: {
+              top: toRgb(secondary.signature.top),
+              middle: toRgb(secondary.signature.middle),
+              bottom: toRgb(secondary.signature.bottom),
+            },
+            detectedColor: secondary.dominantColor,
+            durationMs: totalDurationMs,
+            lightingWarning: activeLightingWarning,
+            duplicateFlagged: isDuplicateFlag,
+            dupSimilarity,
+            outOfShiftSandbox,
+            isSundaySandbox: isTest && shiftEval.isSunday,
+            isTest,
+          });
+          setCooldownSec(
+            isTest
+              ? APP_CONFIG.SCAN_GUIDE.cooldownSecondsTest
+              : APP_CONFIG.SCAN_GUIDE.cooldownSecondsLive
+          );
+          void refreshClassTodayCount();
+        } catch (err) {
+          stopCamera();
+          setSubmitError(
+            err instanceof Error ? err.message : 'Không thể ghi nhận lượt chụp.'
+          );
+        }
       } finally {
+        if (captureAbortRef.current === abortController) {
+          captureAbortRef.current = null;
+        }
+        processingRef.current = false;
         setProcessing(false);
+        setShotStatusNote(null);
       }
     },
     [
@@ -710,80 +933,161 @@ export function StudentView({ mode }: StudentViewProps) {
       settings.points_per_cup,
       useRemote,
       clock.workDate,
+      lightingWarning,
       stopCamera,
       refreshClassTodayCount,
     ]
   );
 
   // User clicks Shutter Button:
-  // Step 1 -> captures front view cleanly
-  // Step 2 -> captures rotated view cleanly -> immediately triggers Phase 2 AI once
-  const handleShutterClick = () => {
+  // Step 1 -> safely captures front view with isCapturing + try/finally -> unlocks Step 2 immediately
+  // Step 2 -> safely captures rotated view -> runs Phase 2 AI with timeout & AbortController
+  const handleShutterClick = async () => {
     const videoEl = videoRef.current;
-    if (!videoEl || !cameraReady || processing) return;
-
-    const rect = videoEl.getBoundingClientRect();
-    const check = runFramePreCheck(videoEl, rect.width, rect.height, prevSigRef.current, 0);
-    setFrameCode(check.code);
-    setFrameMessage(check.message);
-
-    if (check.code === 'frozen') {
-      setCaptureNotice(check.message);
+    if (
+      !videoEl ||
+      !cameraReady ||
+      capturingRef.current ||
+      processing ||
+      processingRef.current ||
+      modelStatus !== 'ready'
+    ) {
       return;
     }
 
+    capturingRef.current = true;
+    setIsCapturing(true);
     setCaptureNotice(null);
 
-    if (phase === 'align_front') {
-      try {
-        const frontCanvas = captureGuideFrameCanvas(videoEl, rect.width, rect.height);
-        disposeCanvas(frontCanvasRef.current);
-        frontCanvasRef.current = frontCanvas;
-        frontDHashRef.current = check.dhash;
-        // Tiny ephemeral preview thumbnail held in memory only until Phase 2 ends
-        setFrontCapturedPreview(frontCanvas.toDataURL('image/jpeg', 0.6));
-        setPhase('align_rotate');
-      } catch {
-        setCaptureNotice('Chưa chụp được ảnh mặt trước, hãy thử lại.');
-      }
-      return;
-    }
+    // Safety unlock in case a mobile browser ever hangs canvas draw / video frame read
+    const safetyUnlockTimer = window.setTimeout(() => {
+      capturingRef.current = false;
+      setIsCapturing(false);
+      setShotStatusNote(null);
+    }, 6000);
 
-    if (phase === 'align_rotate') {
-      const frontCanvas = frontCanvasRef.current;
-      const frontHash = frontDHashRef.current;
-      if (!frontCanvas || !frontHash) {
-        setPhase('align_front');
+    try {
+      setShotStatusNote(phase === 'align_front' ? 'Đang xử lý ảnh 1...' : 'Đang xử lý ảnh 2...');
+      await yieldToUi();
+
+      const liveVideo = videoRef.current;
+      if (!liveVideo || liveVideo.readyState < 2) {
+        setCaptureNotice('Camera chưa sẵn sàng — hãy chờ 1 giây hoặc bấm Reset camera.');
         return;
       }
 
-      const diff = hammingDistanceHex(frontHash, check.dhash);
-      if (diff < APP_CONFIG.SCAN_GUIDE.rotationMinDiff) {
-        setCaptureNotice('Góc chụp còn quá giống ảnh 1 — hãy xoay nhẹ bình khoảng 1/3 vòng rồi bấm chụp lại.');
+      const rect = liveVideo.getBoundingClientRect();
+      const check = runFramePreCheck(liveVideo, rect.width, rect.height, prevSigRef.current, 0);
+      setFrameCode(check.code);
+      setFrameMessage(check.message);
+      setLightingWarning(check.lightingWarning);
+
+      if (check.code === 'frozen') {
+        setCaptureNotice(check.message);
         return;
       }
 
-      try {
-        const rotateCanvas = captureGuideFrameCanvas(videoEl, rect.width, rect.height);
-        void runAiOnCapturedPair(frontCanvas, rotateCanvas, 'camera_stream', frontHash, check.dhash);
-      } catch {
-        setCaptureNotice('Chưa chụp được ảnh góc xoay, hãy thử lại.');
+      if (phase === 'align_front') {
+        let frontCanvas: HTMLCanvasElement | null = null;
+        try {
+          frontCanvas = captureGuideFrameCanvas(liveVideo, rect.width, rect.height);
+          const previewDataUrl = frontCanvas.toDataURL('image/jpeg', 0.6);
+
+          disposeCanvas(frontCanvasRef.current);
+          frontCanvasRef.current = frontCanvas;
+          frontCanvas = null;
+          frontDHashRef.current = check.dhash;
+          frontLightingWarningRef.current = check.lightingWarning;
+          captureStartedAtRef.current =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
+          setFrontCapturedPreview(previewDataUrl);
+          setPhase('align_rotate');
+          setShotStatusNote('Sẵn sàng chụp góc 2');
+
+          // Ensure mobile browsers didn't silently pause the live video stream after Shot 1
+          if (liveVideo.paused) {
+            liveVideo.play().catch(() => {
+              setCaptureNotice('Luồng camera bị tạm dừng — bấm Reset camera / Chụp lại từ đầu.');
+            });
+          }
+        } catch {
+          disposeCanvas(frontCanvas);
+          setCaptureNotice('Chưa chụp được ảnh mặt trước, hãy thử lại.');
+          setShotStatusNote(null);
+        }
+        return;
       }
+
+      if (phase === 'align_rotate') {
+        const frontCanvas = frontCanvasRef.current;
+        const frontHash = frontDHashRef.current;
+        if (!frontCanvas || !frontHash) {
+          setPhase('align_front');
+          setShotStatusNote(null);
+          return;
+        }
+
+        const diff = hammingDistanceHex(frontHash, check.dhash);
+        if (diff < APP_CONFIG.SCAN_GUIDE.rotationMinDiff) {
+          setCaptureNotice(
+            'Góc chụp còn quá giống ảnh 1 — hãy xoay nhẹ bình khoảng 1/3 vòng rồi bấm chụp lại.'
+          );
+          setShotStatusNote('Sẵn sàng chụp góc 2');
+          return;
+        }
+
+        try {
+          const rotateCanvas = captureGuideFrameCanvas(liveVideo, rect.width, rect.height);
+          // Detach immediately so frontCanvas cannot be double-processed or double-disposed
+          frontCanvasRef.current = null;
+          void runAiOnCapturedPair(
+            frontCanvas,
+            rotateCanvas,
+            'camera_stream',
+            frontHash,
+            check.dhash
+          );
+        } catch {
+          setCaptureNotice('Chưa chụp được ảnh góc xoay, hãy thử lại.');
+          setShotStatusNote('Sẵn sàng chụp góc 2');
+        }
+      }
+    } finally {
+      window.clearTimeout(safetyUnlockTimer);
+      capturingRef.current = false;
+      setIsCapturing(false);
     }
   };
+
+  // Full camera & capture pipeline reset (always clickable if mobile browser stalls stream after Shot 1)
+  const handleResetCameraAndRestart = useCallback(() => {
+    stopCamera();
+    clearSnapshots();
+    setSubmitError(null);
+    setRejectedOutcome(null);
+    setApprovedOutcome(null);
+    setCameraError(null);
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      void openCamera();
+    }, 120);
+  }, [stopCamera, clearSnapshots, openCamera]);
 
   const handleRetakeFront = () => {
     disposeCanvas(frontCanvasRef.current);
     frontCanvasRef.current = null;
     frontDHashRef.current = null;
+    frontLightingWarningRef.current = null;
+    captureStartedAtRef.current = null;
     setFrontCapturedPreview(null);
     setCaptureNotice(null);
+    setShotStatusNote(null);
     setPhase('align_front');
   };
 
   // Sandbox-only 2-photo upload test
   const processUploadedFile = async (file: File) => {
-    if (!isTest || !selectedClass || modelStatus !== 'ready' || processing) return;
+    if (!isTest || !selectedClass || modelStatus !== 'ready' || processing || processingRef.current) return;
     setUploadError(null);
     setRejectedOutcome(null);
     setApprovedOutcome(null);
@@ -798,15 +1102,21 @@ export function StudentView({ mode }: StudentViewProps) {
       return;
     }
 
+    let c1: HTMLCanvasElement | null = null;
+    let c2: HTMLCanvasElement | null = null;
     setProcessing(true);
     try {
-      const [c1, c2] = await Promise.all([
+      [c1, c2] = await Promise.all([
         fileToModelCanvas(pendingUploadFront),
         fileToModelCanvas(file),
       ]);
       setPendingUploadFront(null);
       await runAiOnCapturedPair(c1, c2, 'file_upload', 'upload-front', 'upload-rotate');
+      c1 = null;
+      c2 = null;
     } catch (err) {
+      disposeCanvas(c1);
+      disposeCanvas(c2);
       setProcessing(false);
       setUploadError(err instanceof Error ? err.message : 'Không thể đọc ảnh thử.');
     }
@@ -847,10 +1157,17 @@ export function StudentView({ mode }: StudentViewProps) {
     return `Ca chiều (${settings.afternoon_start.slice(0, 5)}–${settings.afternoon_end.slice(0, 5)})`;
   }, [selectedClass, settings, gradeShifts]);
 
+  const availableGrades = useMemo(
+    () => getAvailableGrades(classes.map((c) => c.name)),
+    [classes]
+  );
+
+  const isAiBusy = modelStatus === 'loading' || modelStatus === 'warming';
   const canStartCamera =
+    !loadingInit &&
     Boolean(selectedClass) &&
     cooldownSec === 0 &&
-    modelStatus === 'ready' &&
+    modelStatus !== 'error' &&
     (isTest || shiftEval.isAllowedNow);
 
   const isFrameReady = frameCode === 'ok';
@@ -875,11 +1192,15 @@ export function StudentView({ mode }: StudentViewProps) {
         </p>
       </section>
 
-      {/* AI Model Load Status Banner */}
-      {modelStatus === 'loading' && (
+      {/* AI Model Preload & Warm-up Status Banner */}
+      {isAiBusy && (
         <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900 flex items-center gap-2.5">
           <Loader2 className="w-4 h-4 shrink-0 animate-spin text-sky-600" />
-          <span>Đang tải mô hình AI... (chỉ mất vài giây ở lần đầu)</span>
+          <span>
+            {modelStatus === 'warming'
+              ? 'Đang khởi động AI để các lần chụp sau chạy mượt (~1 giây)...'
+              : 'Đang khởi động AI... (chỉ tải 1 lần khi mở trang)'}
+          </span>
         </div>
       )}
 
@@ -958,6 +1279,41 @@ export function StudentView({ mode }: StudentViewProps) {
               <span>Thi đua Thứ 2 – Thứ 7</span>
             </div>
           )}
+
+          {/* Compact synced shift schedule for all grades */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
+              {availableGrades.map((grade) => {
+                const s = getAllowedSessionForClass(grade, gradeShifts);
+                return (
+                  <span key={grade} className="whitespace-nowrap">
+                    <span className="font-semibold text-slate-900">Khối {grade}:</span>{' '}
+                    <span className={s === 'morning' ? 'text-sky-700 font-medium' : 'text-amber-800 font-medium'}>
+                      {s === 'morning' ? 'Sáng' : 'Chiều'}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2 text-slate-500 shrink-0">
+              {shiftSyncedAt && (
+                <span className="tabular-nums whitespace-nowrap">
+                  {shiftSyncSource === 'demo' ? 'Sandbox' : 'Đồng bộ'}{' '}
+                  {formatTimestampVietnam(shiftSyncedAt)}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void syncRemoteConfig({ silent: false })}
+                disabled={syncingConfig || loadingInit}
+                className="min-h-[28px] px-2 rounded-md border border-slate-200 bg-white hover:bg-sky-50 text-sky-700 font-medium inline-flex items-center gap-1 transition-colors disabled:opacity-60 cursor-pointer"
+                title="Làm mới ca học từ Supabase"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingConfig ? 'animate-spin' : ''}`} />
+                <span>Làm mới</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         {selectedClass && !shiftEval.isAllowedNow && (
@@ -993,7 +1349,7 @@ export function StudentView({ mode }: StudentViewProps) {
             2. Căn khung & chụp ảnh xác nhận
           </h2>
           <span className="text-xs text-slate-500">
-            Ngưỡng AI {Math.round(APP_CONFIG.AI_MIN_CONFIDENCE * 100)}%
+            Ngưỡng AI {Math.round(APP_CONFIG.AI_CONFIDENCE_THRESHOLD * 100)}%
           </span>
         </div>
 
@@ -1046,6 +1402,21 @@ export function StudentView({ mode }: StudentViewProps) {
                       )}
                   </div>
                 )}
+                {isTest && approvedOutcome.detectedColor && (
+                  <p className="text-xs text-sky-900/90 tabular-nums pt-0.5">
+                    Màu dự đoán (Sandbox):{' '}
+                    <span className="font-semibold">{approvedOutcome.detectedColor.name}</span>{' '}
+                    ({Math.round(approvedOutcome.detectedColor.confidence * 100)}%) · LAB(
+                    {approvedOutcome.detectedColor.lab.L}, {approvedOutcome.detectedColor.lab.a},{' '}
+                    {approvedOutcome.detectedColor.lab.b}) · HSV(
+                    {approvedOutcome.detectedColor.hsv.h}°,{' '}
+                    {Math.round(approvedOutcome.detectedColor.hsv.s * 100)}%,{' '}
+                    {Math.round(approvedOutcome.detectedColor.hsv.v * 100)}%)
+                    {typeof approvedOutcome.durationMs === 'number'
+                      ? ` · ${approvedOutcome.durationMs}ms`
+                      : ''}
+                  </p>
+                )}
                 {approvedOutcome.duplicateFlagged && (
                   <p className="text-xs font-medium text-amber-800">
                     Gắn cờ kiểm tra: tương đồng màu 3 vùng{' '}
@@ -1063,8 +1434,11 @@ export function StudentView({ mode }: StudentViewProps) {
 
             <div className="pt-3 border-t border-sky-200/70 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
               <span className="tabular-nums">
-                Bình cá nhân: {Math.round(approvedOutcome.scores.binh_ca_nhan * 100)}% · Không hợp lệ:{' '}
-                {Math.round(approvedOutcome.scores.khong_hop_le * 100)}% · Chênh lệch:{' '}
+                {typeof approvedOutcome.shot1Confidence === 'number' &&
+                typeof approvedOutcome.shot2Confidence === 'number'
+                  ? `Ảnh 1: ${Math.round(approvedOutcome.shot1Confidence * 100)}% · Ảnh 2: ${Math.round(approvedOutcome.shot2Confidence * 100)}% · `
+                  : ''}
+                Bình cá nhân: {Math.round(approvedOutcome.scores.binh_ca_nhan * 100)}% · Chênh lệch:{' '}
                 {Math.round(approvedOutcome.margin * 100)}%
               </span>
               <button
@@ -1094,10 +1468,29 @@ export function StudentView({ mode }: StudentViewProps) {
                 </p>
                 {rejectedOutcome.scores && (
                   <p className="text-xs text-rose-800/80 tabular-nums pt-0.5">
+                    {typeof rejectedOutcome.shot1Confidence === 'number' &&
+                    typeof rejectedOutcome.shot2Confidence === 'number'
+                      ? `Ảnh 1: ${Math.round(rejectedOutcome.shot1Confidence * 100)}% · Ảnh 2: ${Math.round(rejectedOutcome.shot2Confidence * 100)}% · `
+                      : ''}
                     Bình cá nhân: {Math.round(rejectedOutcome.scores.binh_ca_nhan * 100)}% · Không hợp lệ:{' '}
                     {Math.round(rejectedOutcome.scores.khong_hop_le * 100)}%
                     {typeof rejectedOutcome.margin === 'number' &&
                       ` · Chênh lệch: ${Math.round(rejectedOutcome.margin * 100)}%`}
+                  </p>
+                )}
+                {isTest && rejectedOutcome.detectedColor && (
+                  <p className="text-xs text-rose-900/85 tabular-nums pt-0.5">
+                    Màu dự đoán (Sandbox):{' '}
+                    <span className="font-semibold">{rejectedOutcome.detectedColor.name}</span>{' '}
+                    ({Math.round(rejectedOutcome.detectedColor.confidence * 100)}%) · LAB(
+                    {rejectedOutcome.detectedColor.lab.L}, {rejectedOutcome.detectedColor.lab.a},{' '}
+                    {rejectedOutcome.detectedColor.lab.b}) · HSV(
+                    {rejectedOutcome.detectedColor.hsv.h}°,{' '}
+                    {Math.round(rejectedOutcome.detectedColor.hsv.s * 100)}%,{' '}
+                    {Math.round(rejectedOutcome.detectedColor.hsv.v * 100)}%)
+                    {typeof rejectedOutcome.durationMs === 'number'
+                      ? ` · ${rejectedOutcome.durationMs}ms`
+                      : ''}
                   </p>
                 )}
               </div>
@@ -1202,11 +1595,24 @@ export function StudentView({ mode }: StudentViewProps) {
               <span className="font-medium">
                 {phase === 'analyzing'
                   ? 'Đang gửi 2 ảnh đã center-crop vào mô hình AI...'
+                  : shotStatusNote
+                  ? shotStatusNote
                   : phase === 'align_rotate' && isFrameReady
-                  ? 'Đã vào vùng trung tâm — Xoay nhẹ bình rồi bấm Chụp ảnh 2'
+                  ? 'Sẵn sàng chụp góc 2 — Xoay nhẹ bình rồi bấm Chụp'
                   : frameMessage}
               </span>
             </div>
+
+              {/* Early non-blocking warning for weak / uneven lighting (does NOT lower 90% threshold) */}
+              {lightingWarning && phase !== 'analyzing' && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 flex items-center gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                  <span>{lightingWarning}</span>
+                </div>
+              )}
 
               {captureNotice && (
                 <p className="text-xs font-medium text-rose-600 px-1">
@@ -1214,19 +1620,39 @@ export function StudentView({ mode }: StudentViewProps) {
                 </p>
               )}
 
-              {/* Discrete Capture Controls — always clickable when camera is ready */}
+              {/* Discrete Capture Controls — safe try/finally + always-available Reset camera button */}
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={handleShutterClick}
-                  disabled={!cameraReady || processing || phase === 'analyzing'}
+                  onClick={() => void handleShutterClick()}
+                  disabled={
+                    !cameraReady ||
+                    isCapturing ||
+                    processing ||
+                    phase === 'analyzing' ||
+                    modelStatus !== 'ready'
+                  }
                   className="flex-1 min-h-[46px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  <Camera className="w-4 h-4" />
+                  {isAiBusy || isCapturing || processing || phase === 'analyzing' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Camera className="w-4 h-4" />
+                  )}
                   <span>
-                    {phase === 'align_rotate'
-                      ? 'Chụp ảnh 2 (góc xoay)'
-                      : 'Chụp ảnh 1 (mặt trước)'}
+                    {processing || phase === 'analyzing'
+                      ? 'Đang phân tích AI...'
+                      : isCapturing
+                      ? phase === 'align_front'
+                        ? 'Đang xử lý ảnh 1...'
+                        : 'Đang xử lý ảnh 2...'
+                      : isAiBusy
+                      ? 'Đang khởi động AI...'
+                      : modelStatus === 'error'
+                      ? 'AI chưa sẵn sàng'
+                      : phase === 'align_rotate'
+                      ? 'Sẵn sàng chụp · Ảnh 2 (xoay)'
+                      : 'Sẵn sàng chụp · Ảnh 1'}
                   </span>
                 </button>
 
@@ -1234,7 +1660,8 @@ export function StudentView({ mode }: StudentViewProps) {
                 <button
                   type="button"
                   onClick={handleRetakeFront}
-                  className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-sm font-medium whitespace-nowrap cursor-pointer"
+                  disabled={isCapturing}
+                  className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-sm font-medium whitespace-nowrap disabled:opacity-50 cursor-pointer"
                 >
                   Chụp lại ảnh 1
                 </button>
@@ -1242,11 +1669,19 @@ export function StudentView({ mode }: StudentViewProps) {
 
               <button
                 type="button"
+                onClick={handleResetCameraAndRestart}
+                className="min-h-[46px] px-3.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reset camera / Chụp lại từ đầu</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   stopCamera();
                   clearSnapshots();
                 }}
-                disabled={processing}
                 className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-sm font-medium whitespace-nowrap cursor-pointer"
               >
                 Đóng
@@ -1288,8 +1723,8 @@ export function StudentView({ mode }: StudentViewProps) {
                   <span>
                     {cooldownSec > 0
                       ? `Chờ ${cooldownSec}s để chụp lại`
-                      : modelStatus === 'loading'
-                      ? 'Đang tải mô hình AI...'
+                      : modelStatus === 'error'
+                      ? 'Chưa tải được AI'
                       : 'Mở camera chụp ảnh'}
                   </span>
                 </button>

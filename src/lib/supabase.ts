@@ -280,3 +280,251 @@ export async function testSupabaseConnection(): Promise<ConnectionCheckItem[]> {
 
   return results;
 }
+
+export const GRADE_SHIFT_CONFIG_MARKER = 'config-grade-shifts-v1';
+
+export interface RemoteGradeShiftResult {
+  shifts: Record<string, 'morning' | 'afternoon'>;
+  updatedAt: string | null;
+  source: 'app_settings' | 'submissions_fallback' | 'default';
+  error: string | null;
+}
+
+function sanitizeShiftMap(raw: unknown): Record<string, 'morning' | 'afternoon'> {
+  if (!raw || typeof raw !== 'object') return {};
+  const obj = raw as Record<string, unknown>;
+  const source =
+    obj.shifts && typeof obj.shifts === 'object'
+      ? (obj.shifts as Record<string, unknown>)
+      : obj;
+  const cleaned: Record<string, 'morning' | 'afternoon'> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === 'morning' || v === 'afternoon') {
+      const key = k.trim().toUpperCase();
+      if (key) cleaned[key] = v;
+    }
+  }
+  return cleaned;
+}
+
+function isMissingColumnError(err: PostgrestErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code ?? '');
+  const msg = String(err.message ?? '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('grade_shifts') ||
+    msg.includes('column')
+  );
+}
+
+/**
+ * Tải cấu hình phân ca sáng/chiều theo khối lớp trực tiếp từ Supabase (không bị khóa cứng localStorage).
+ * Ưu tiên cột `app_settings.grade_shifts`; nếu database chưa thêm cột này, tự fallback sang bản ghi
+ * đánh dấu ẩn (`status='rejected'`, `algorithm='config-grade-shifts-v1'`) trong bảng `submissions`
+ * để đồng bộ ngay giữa máy tính và điện thoại mà không cần chạy thêm SQL.
+ */
+export async function fetchRemoteGradeShifts(
+  fallbackDefaults: Record<string, 'morning' | 'afternoon'>
+): Promise<RemoteGradeShiftResult> {
+  if (!supabase) {
+    return {
+      shifts: { ...fallbackDefaults },
+      updatedAt: null,
+      source: 'default',
+      error: 'Chưa cấu hình Supabase.',
+    };
+  }
+
+  // 1) Preferred: app_settings.grade_shifts JSONB column
+  const settingsRes = await supabase
+    .from('app_settings')
+    .select('grade_shifts')
+    .eq('id', 1)
+    .limit(1);
+
+  if (!settingsRes.error) {
+    const row = Array.isArray(settingsRes.data) && settingsRes.data.length > 0
+      ? (settingsRes.data[0] as { grade_shifts?: unknown })
+      : null;
+    const raw = row?.grade_shifts;
+    if (raw && typeof raw === 'object') {
+      const parsed = sanitizeShiftMap(raw);
+      const updatedAt =
+        typeof (raw as { updated_at?: unknown }).updated_at === 'string'
+          ? String((raw as { updated_at: string }).updated_at)
+          : null;
+      if (Object.keys(parsed).length > 0) {
+        return {
+          shifts: { ...fallbackDefaults, ...parsed },
+          updatedAt,
+          source: 'app_settings',
+          error: null,
+        };
+      }
+    }
+    return {
+      shifts: { ...fallbackDefaults },
+      updatedAt: null,
+      source: 'app_settings',
+      error: null,
+    };
+  }
+
+  if (!isMissingColumnError(settingsRes.error)) {
+    return {
+      shifts: { ...fallbackDefaults },
+      updatedAt: null,
+      source: 'default',
+      error: formatSupabaseError(settingsRes.error, 'app_settings'),
+    };
+  }
+
+  // 2) Zero-migration fallback on existing 3-table schema: latest config marker in submissions
+  const fallbackRes = await supabase
+    .from('submissions')
+    .select('id,features,created_at')
+    .eq('status', 'rejected')
+    .contains('features', { algorithm: GRADE_SHIFT_CONFIG_MARKER })
+    .order('created_at', { ascending: false })
+    .limit(1);
+
+  if (fallbackRes.error) {
+    return {
+      shifts: { ...fallbackDefaults },
+      updatedAt: null,
+      source: 'default',
+      error: formatSupabaseError(fallbackRes.error, 'submissions'),
+    };
+  }
+
+  const markerRow = Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0
+    ? (fallbackRes.data[0] as { features?: unknown; created_at?: string })
+    : null;
+  if (markerRow?.features && typeof markerRow.features === 'object') {
+    const feat = markerRow.features as { shifts?: unknown; updated_at?: unknown };
+    const parsed = sanitizeShiftMap(feat.shifts);
+    const updatedAt =
+      typeof feat.updated_at === 'string' ? feat.updated_at : markerRow.created_at ?? null;
+    if (Object.keys(parsed).length > 0) {
+      return {
+        shifts: { ...fallbackDefaults, ...parsed },
+        updatedAt,
+        source: 'submissions_fallback',
+        error: null,
+      };
+    }
+  }
+
+  return {
+    shifts: { ...fallbackDefaults },
+    updatedAt: null,
+    source: 'submissions_fallback',
+    error: null,
+  };
+}
+
+/**
+ * Lưu cấu hình phân ca từng khối lên Supabase để điện thoại và máy tính khác đồng bộ ngay lập tức.
+ */
+export async function saveRemoteGradeShifts(
+  shifts: Record<string, 'morning' | 'afternoon'>,
+  preferredClassId?: string
+): Promise<{
+  ok: boolean;
+  updatedAt: string;
+  source: 'app_settings' | 'submissions_fallback';
+  error: string | null;
+}> {
+  const updatedAt = new Date().toISOString();
+  if (!supabase) {
+    return {
+      ok: false,
+      updatedAt,
+      source: 'app_settings',
+      error: 'Chưa cấu hình Supabase.',
+    };
+  }
+
+  const payload = { shifts, updated_at: updatedAt };
+
+  // 1) Try updating dedicated app_settings.grade_shifts column first
+  const updateRes = await supabase
+    .from('app_settings')
+    .update({ grade_shifts: payload })
+    .eq('id', 1);
+
+  if (!updateRes.error) {
+    return { ok: true, updatedAt, source: 'app_settings', error: null };
+  }
+
+  if (!isMissingColumnError(updateRes.error)) {
+    return {
+      ok: false,
+      updatedAt,
+      source: 'app_settings',
+      error: formatSupabaseError(updateRes.error, 'app_settings'),
+    };
+  }
+
+  // 2) Zero-migration fallback on existing 3-table schema: store single hidden marker row in submissions
+  let classId = preferredClassId ?? '';
+  if (!classId) {
+    const clsRes = await supabase.from('classes').select('id').limit(1);
+    const firstRow = Array.isArray(clsRes.data) && clsRes.data.length > 0
+      ? (clsRes.data[0] as { id?: string })
+      : null;
+    classId = firstRow?.id ?? '';
+  }
+
+  if (!classId) {
+    return {
+      ok: false,
+      updatedAt,
+      source: 'submissions_fallback',
+      error: 'Hãy thêm ít nhất 1 lớp học trước khi lưu phân ca lên Supabase.',
+    };
+  }
+
+  // Find old marker rows to keep table spotless (strictly 1 latest marker row)
+  const oldRes = await supabase
+    .from('submissions')
+    .select('id')
+    .eq('status', 'rejected')
+    .contains('features', { algorithm: GRADE_SHIFT_CONFIG_MARKER })
+    .limit(10);
+  const oldIds = Array.isArray(oldRes.data)
+    ? oldRes.data.map((r) => String((r as { id: string }).id))
+    : [];
+
+  const insertRes = await supabase.from('submissions').insert({
+    class_id: classId,
+    work_date: '2000-01-01',
+    session: 'morning',
+    status: 'rejected',
+    is_duplicate_flag: false,
+    is_over_quota_flag: false,
+    features: {
+      algorithm: GRADE_SHIFT_CONFIG_MARKER,
+      shifts,
+      updated_at: updatedAt,
+      updated_by: 'admin-web',
+    },
+  });
+
+  if (insertRes.error) {
+    return {
+      ok: false,
+      updatedAt,
+      source: 'submissions_fallback',
+      error: formatSupabaseError(insertRes.error, 'submissions'),
+    };
+  }
+
+  if (oldIds.length > 0) {
+    await supabase.from('submissions').delete().in('id', oldIds);
+  }
+
+  return { ok: true, updatedAt, source: 'submissions_fallback', error: null };
+}

@@ -13,7 +13,9 @@ export interface FrameCheckResult {
   code: FrameIssueCode;
   message: string;
   brightness: number;
+  contrastStd: number;
   sharpness: number;
+  lightingWarning: string | null;
   dhash: string;
   frameDelta: number;
   signature: Float32Array;
@@ -170,6 +172,22 @@ export function captureGuideFrameCanvas(
   return canvas;
 }
 
+let scratchCanvas: HTMLCanvasElement | null = null;
+let scratchCtx: CanvasRenderingContext2D | null = null;
+
+function getScratchContext(w: number, h: number): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (!scratchCanvas) {
+    scratchCanvas = document.createElement('canvas');
+  }
+  if (scratchCanvas.width !== w) scratchCanvas.width = w;
+  if (scratchCanvas.height !== h) scratchCanvas.height = h;
+  if (!scratchCtx) {
+    scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  return scratchCtx;
+}
+
 /**
  * Kiểm tra cực nhẹ ở Pha 1 (không tách nền, không ép hình học cứng, không chạy AI):
  * Chỉ xác nhận camera sống, đủ sáng, có chi tiết và tạm nét để đổi màu nhẹ viền khung căn.
@@ -186,10 +204,7 @@ export function runFramePreCheck(
   const sampleW = 64;
   const sampleH = 64;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = sampleW;
-  canvas.height = sampleH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const ctx = getScratchContext(sampleW, sampleH);
 
   if (!ctx || !natW || !natH) {
     return {
@@ -197,7 +212,9 @@ export function runFramePreCheck(
       code: 'frozen',
       message: 'Đang chờ tín hiệu từ camera...',
       brightness: 0,
+      contrastStd: 0,
       sharpness: 0,
+      lightingWarning: null,
       dhash: '',
       frameDelta: 0,
       signature: new Float32Array(0),
@@ -205,25 +222,20 @@ export function runFramePreCheck(
   }
 
   let data: Uint8ClampedArray;
-  try {
-    const crop = computeGuideCropRect(natW, natH, displayW, displayH);
-    ctx.drawImage(
-      video,
-      crop.sx,
-      crop.sy,
-      crop.sWidth,
-      crop.sHeight,
-      0,
-      0,
-      sampleW,
-      sampleH
-    );
-    data = ctx.getImageData(0, 0, sampleW, sampleH).data;
-  } finally {
-    ctx.clearRect(0, 0, sampleW, sampleH);
-    canvas.width = 0;
-    canvas.height = 0;
-  }
+  const crop = computeGuideCropRect(natW, natH, displayW, displayH);
+  ctx.clearRect(0, 0, sampleW, sampleH);
+  ctx.drawImage(
+    video,
+    crop.sx,
+    crop.sy,
+    crop.sWidth,
+    crop.sHeight,
+    0,
+    0,
+    sampleW,
+    sampleH
+  );
+  data = ctx.getImageData(0, 0, sampleW, sampleH).data;
 
   const total = sampleW * sampleH;
   const lum = new Float32Array(total);
@@ -273,13 +285,51 @@ export function runFramePreCheck(
   const sharpness = gradSum / Math.max(1, gradCount);
   const contrastStd = Math.sqrt(varSum / Math.max(1, gradCount));
 
+  // Detect uneven lighting / strong shadow split (top vs bottom, left vs right)
+  let topSum = 0;
+  let botSum = 0;
+  let leftSum = 0;
+  let rightSum = 0;
+  const halfH = sampleH >> 1;
+  const halfW = sampleW >> 1;
+  for (let y = 0; y < sampleH; y++) {
+    for (let x = 0; x < sampleW; x++) {
+      const l = lum[y * sampleW + x];
+      if (y < halfH) topSum += l;
+      else botSum += l;
+      if (x < halfW) leftSum += l;
+      else rightSum += l;
+    }
+  }
+  const halfCount = (sampleW * sampleH) / 2;
+  const unevenV = Math.abs(topSum - botSum) / halfCount;
+  const unevenH = Math.abs(leftSum - rightSum) / halfCount;
+  const maxUneven = Math.max(unevenV, unevenH);
+
+  let lightingWarning: string | null = null;
+  if (brightness < APP_CONFIG.SCAN_GUIDE.warnLowBrightness) {
+    lightingWarning =
+      'Ánh sáng yếu — hãy đưa bình ra chỗ sáng hơn để AI dễ đạt ngưỡng 90%';
+  } else if (brightness > APP_CONFIG.SCAN_GUIDE.warnHighBrightness) {
+    lightingWarning =
+      'Ánh sáng hơi gắt / ngược sáng — xoay nhẹ bình tránh chói đèn';
+  } else if (
+    contrastStd >= APP_CONFIG.SCAN_GUIDE.warnHighContrastStd ||
+    maxUneven >= APP_CONFIG.SCAN_GUIDE.warnUnevenLumaDiff
+  ) {
+    lightingWarning =
+      'Chênh sáng mạnh (nửa sáng nửa bóng râm) — chỉnh góc để ánh sáng đều hơn';
+  }
+
   if (frozenCount >= APP_CONFIG.SCAN_GUIDE.frozenMaxTicks) {
     return {
       ok: false,
       code: 'frozen',
-      message: 'Camera có vẻ đứng hình — hãy thử mở lại camera',
+      message: 'Camera có vẻ đứng hình — hãy bấm Reset camera / Chụp lại từ đầu',
       brightness,
+      contrastStd,
       sharpness,
+      lightingWarning,
       dhash,
       frameDelta,
       signature,
@@ -290,9 +340,11 @@ export function runFramePreCheck(
     return {
       ok: false,
       code: 'too_dark',
-      message: 'Ánh sáng hơi yếu — đưa bình ra chỗ sáng hơn',
+      message: 'Ánh sáng yếu — đưa bình ra chỗ sáng hơn',
       brightness,
+      contrastStd,
       sharpness,
+      lightingWarning: lightingWarning ?? 'Ánh sáng yếu — dễ trượt ngưỡng AI 90%',
       dhash,
       frameDelta,
       signature,
@@ -305,7 +357,9 @@ export function runFramePreCheck(
       code: 'too_bright',
       message: 'Khung hình bị chói — tránh quay ngược sáng',
       brightness,
+      contrastStd,
       sharpness,
+      lightingWarning: lightingWarning ?? 'Ánh sáng quá chói — dễ trượt ngưỡng AI 90%',
       dhash,
       frameDelta,
       signature,
@@ -318,7 +372,9 @@ export function runFramePreCheck(
       code: 'empty',
       message: 'Đưa bình vào vùng trung tâm khung hình',
       brightness,
+      contrastStd,
       sharpness,
+      lightingWarning,
       dhash,
       frameDelta,
       signature,
@@ -331,7 +387,9 @@ export function runFramePreCheck(
       code: 'blurry',
       message: 'Hình hơi mờ — giữ yên tay một chút',
       brightness,
+      contrastStd,
       sharpness,
+      lightingWarning,
       dhash,
       frameDelta,
       signature,
@@ -341,9 +399,13 @@ export function runFramePreCheck(
   return {
     ok: true,
     code: 'ok',
-    message: 'Đã vào vùng trung tâm — Sẵn sàng chụp',
+    message: lightingWarning
+      ? 'Đã vào khung · Lưu ý ánh sáng yếu / chênh sáng'
+      : 'Đã vào vùng trung tâm — Sẵn sàng chụp',
     brightness,
+    contrastStd,
     sharpness,
+    lightingWarning,
     dhash,
     frameDelta,
     signature,
